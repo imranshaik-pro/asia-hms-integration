@@ -1,4 +1,6 @@
 # No schema patches are required for the initial ASIA HMS integration MVP.
 
+[pre_model_sync]
+
 [post_model_sync]
 asia_hms_integration.phase3a_origin_backfill
