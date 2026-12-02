@@ -8,6 +8,13 @@ from importlib.metadata import version
 import frappe
 
 
+def select_synthetic_gender():
+    names = frappe.get_all("Gender", pluck="name", order_by="name asc", limit_page_length=1)
+    if names:
+        return names[0]
+    return frappe.get_doc({"doctype": "Gender", "gender": "ASIA CI Synthetic"}).insert().name
+
+
 def run(site):
     run_id = os.environ["GITHUB_RUN_ID"]
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -31,8 +38,11 @@ def run(site):
         marker = "ASIA CI Synthetic " + run_id
         if site.endswith("-restore.test"):
             assert frappe.db.count("Patient", {"first_name": marker}) == 1
+            gender = frappe.db.get_value("Patient", {"first_name": marker}, "sex")
+            assert gender and frappe.db.exists("Gender", gender)
         else:
-            frappe.get_doc({"doctype": "Patient", "first_name": marker, "sex": "Other"}).insert()
+            gender = select_synthetic_gender()
+            frappe.get_doc({"doctype": "Patient", "first_name": marker, "sex": gender}).insert()
             frappe.db.commit()
 
         tables = (
@@ -54,7 +64,7 @@ def run(site):
 
         frappe.db.savepoint("asia_smoke")
         patient = frappe.get_doc(
-            {"doctype": "Patient", "first_name": marker + " Rollback", "sex": "Other"}
+            {"doctype": "Patient", "first_name": marker + " Rollback", "sex": gender}
         ).insert()
         assert frappe.db.exists("Patient", patient.name)
         frappe.db.rollback(save_point="asia_smoke")
