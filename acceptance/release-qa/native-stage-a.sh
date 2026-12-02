@@ -8,6 +8,7 @@ test "${GITHUB_REF:-}" = refs/heads/test/native-stage-a
 test "${GITHUB_RUN_ATTEMPT:-}" = 1
 
 source_tree=$GITHUB_WORKSPACE
+source "$source_tree/acceptance/release-qa/native-stage-a-app-list.sh"
 scratch=$(mktemp -d "$RUNNER_TEMP/asia-stage-a.XXXXXXXX")
 db="asia-db-${GITHUB_RUN_ID}"
 redis="asia-redis-${GITHUB_RUN_ID}"
@@ -48,7 +49,7 @@ ln -s "$scratch/erpnext" apps/erpnext
 ln -s "$scratch/healthcare" apps/healthcare
 ln -s "$scratch/asia_hms_integration" apps/asia_hms_integration
 uv pip install --python env/bin/python -e apps/erpnext -e apps/healthcare -e apps/asia_hms_integration
-printf '%s\n' erpnext healthcare asia_hms_integration >> sites/apps.txt
+initialize_stage_a_apps sites/apps.txt
 
 db_password=$(openssl rand -hex 24)
 admin_password=$(openssl rand -hex 24)
@@ -70,6 +71,7 @@ for key in redis_cache redis_queue redis_socketio; do
   bench set-config -g "$key" "redis://127.0.0.1:$redis_port"
 done
 new_site() {
+  validate_stage_a_apps sites/apps.txt || return 1
   bench new-site "$@" --db-host 127.0.0.1 --db-port "$db_port" \
     --db-root-username root --db-root-password "$db_password" --admin-password "$admin_password"
 }
