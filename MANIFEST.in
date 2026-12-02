@@ -1,2 +1,3 @@
 recursive-include asia_hms_integration *.json *.js *.txt *.html *.css
 include README.md LICENSE
+exclude asia_hms_integration/invoice_draft.py.bak-before-admin-switch-removal

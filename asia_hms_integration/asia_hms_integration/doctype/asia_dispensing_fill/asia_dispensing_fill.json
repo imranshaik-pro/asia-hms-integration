@@ -1,0 +1,93 @@
+{
+ "doctype": "DocType",
+ "name": "ASIA Dispensing Fill",
+ "module": "ASIA HMS Integration",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "is_submittable": 0,
+ "track_changes": 1,
+ "field_order": [
+  "handoff",
+  "encounter",
+  "patient",
+  "clinic_company",
+  "pharmacy_company",
+  "warehouse",
+  "pharmacist",
+  "posted_at"
+ ],
+ "fields": [
+  {
+   "fieldname": "handoff",
+   "fieldtype": "Link",
+   "label": "Handoff",
+   "options": "ASIA Rx Handoff",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "encounter",
+   "fieldtype": "Link",
+   "label": "Encounter",
+   "options": "Patient Encounter",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "patient",
+   "fieldtype": "Link",
+   "label": "Patient",
+   "options": "Patient",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "clinic_company",
+   "fieldtype": "Link",
+   "label": "Clinic Company",
+   "options": "Company",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "pharmacy_company",
+   "fieldtype": "Link",
+   "label": "Pharmacy Company",
+   "options": "Company",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "options": "Warehouse",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "pharmacist",
+   "fieldtype": "Link",
+   "label": "Pharmacist",
+   "options": "User",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "posted_at",
+   "fieldtype": "Datetime",
+   "label": "Posted At",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  }
+ ],
+ "permissions": []
+}

@@ -10,6 +10,8 @@ import frappe
 from frappe import _
 from frappe.utils import flt, now_datetime
 
+from asia_hms_integration.handoff_policy import handoff_sharing_enabled
+
 
 STOCK_ROLES = {"Physician", "ASIA Pharmacist", "Healthcare Administrator", "System Manager"}
 QUEUE_ROLES = {"ASIA Pharmacist", "System Manager"}
@@ -34,6 +36,11 @@ def _settings():
     if warehouse_company != settings.pharmacy_company:
         frappe.throw(_("The configured pharmacy warehouse belongs to another company."))
     return settings
+
+
+def _require_handoff_sharing(settings):
+    if not handoff_sharing_enabled(settings):
+        frappe.throw(_("Prescription handoff or data-sharing approval is disabled."))
 
 
 def _stock_row(item, warehouse):
@@ -127,10 +134,12 @@ def pharmacy_queue(limit=20):
     """Read minimal dispensing handoff details; not a clinical chart endpoint."""
     _require_roles(QUEUE_ROLES)
     settings = _settings()
+    _require_handoff_sharing(settings)
     limit = max(1, min(int(limit), 50))
     rows = frappe.get_list(
         "ASIA Rx Handoff",
         filters={
+            "clinic_company": settings.clinic_company,
             "pharmacy_company": settings.pharmacy_company,
             "status": ["in", ["Pending", "Review Required", "Quantity Reviewed", "Batch Data Reviewed"]],
         },

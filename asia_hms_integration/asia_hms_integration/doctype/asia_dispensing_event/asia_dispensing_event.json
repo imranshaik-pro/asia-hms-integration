@@ -1,0 +1,160 @@
+{
+ "doctype": "DocType",
+ "name": "ASIA Dispensing Event",
+ "module": "ASIA HMS Integration",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "is_submittable": 0,
+ "track_changes": 1,
+ "field_order": [
+  "request_key",
+  "request_identity",
+  "payload_hash",
+  "encounter",
+  "handoff",
+  "prescription_line",
+  "item",
+  "batch",
+  "warehouse",
+  "quantity",
+  "uom",
+  "pharmacist",
+  "stock_voucher_type",
+  "stock_voucher_name",
+  "stock_voucher_identity"
+ ],
+ "fields": [
+  {
+   "fieldname": "request_key",
+   "fieldtype": "Data",
+   "label": "Request Key",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "request_identity",
+   "fieldtype": "Data",
+   "label": "Request Identity",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "payload_hash",
+   "fieldtype": "Data",
+   "label": "Payload Hash",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "encounter",
+   "fieldtype": "Link",
+   "label": "Encounter",
+   "options": "Patient Encounter",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "handoff",
+   "fieldtype": "Link",
+   "label": "Handoff",
+   "options": "ASIA Rx Handoff",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "prescription_line",
+   "fieldtype": "Data",
+   "label": "Prescription Line",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "item",
+   "fieldtype": "Link",
+   "label": "Item",
+   "options": "Item",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "batch",
+   "fieldtype": "Link",
+   "label": "Batch",
+   "options": "Batch",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "options": "Warehouse",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "quantity",
+   "fieldtype": "Data",
+   "label": "Quantity",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "uom",
+   "fieldtype": "Link",
+   "label": "Uom",
+   "options": "UOM",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "pharmacist",
+   "fieldtype": "Link",
+   "label": "Pharmacist",
+   "options": "User",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "stock_voucher_type",
+   "fieldtype": "Link",
+   "label": "Stock Voucher Type",
+   "options": "DocType",
+   "read_only": 1,
+   "no_copy": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "stock_voucher_name",
+   "fieldtype": "Dynamic Link",
+   "label": "Stock Voucher Name",
+   "options": "stock_voucher_type",
+   "read_only": 1,
+   "no_copy": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "stock_voucher_identity",
+   "fieldtype": "Data",
+   "label": "Stock Voucher Identity",
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1,
+   "reqd": 1
+  }
+ ],
+ "permissions": []
+}

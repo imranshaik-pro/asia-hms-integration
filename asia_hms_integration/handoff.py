@@ -7,15 +7,15 @@ Nothing is sent for drafts. Submission does not reserve inventory or create a bi
 import frappe
 from frappe.utils import now_datetime
 
+from asia_hms_integration.handoff_policy import handoff_sharing_enabled, is_submitted_outpatient_encounter
+from asia_hms_integration.handoff_transaction import handoff_service_write
+
 
 def on_encounter_submit(encounter, method=None):
     settings = frappe.get_single("ASIA Integration Settings")
-    if not settings.enabled or not settings.enable_rx_handoff:
+    if not handoff_sharing_enabled(settings):
         return
-    if not settings.pharmacy_company or encounter.company != settings.clinic_company:
-        return
-    # An inpatient medication order needs a different controlled workflow.
-    if encounter.inpatient_record:
+    if not settings.pharmacy_company or not is_submitted_outpatient_encounter(encounter, settings.clinic_company):
         return
     rows = encounter.get("drug_prescription") or []
     if not rows:
@@ -47,19 +47,22 @@ def on_encounter_submit(encounter, method=None):
             "quantity_to_dispense": 0,
             "quantity_needs_review": 1,
         })
-    handoff.insert(ignore_permissions=True)
+    with handoff_service_write(handoff):
+        handoff.insert(ignore_permissions=True)
 
 
 def on_encounter_cancel(encounter, method=None):
     handoff_name = frappe.db.get_value(
-        "ASIA Rx Handoff", {"source_encounter": encounter.name}, "name"
+        "ASIA Rx Handoff", {"source_encounter": encounter.name}, "name", for_update=True
     )
     if not handoff_name:
         return
-    handoff = frappe.get_doc("ASIA Rx Handoff", handoff_name)
+    # Frappe has already written and locked the encounter before on_cancel.
+    handoff = frappe.get_doc("ASIA Rx Handoff", handoff_name, for_update=True)
     if handoff.status == "Pending":
         handoff.status = "Cancelled"
     elif handoff.status != "Cancelled":
         # Never imply an already processed pharmacy sale was reversed.
         handoff.status = "Review Required"
-    handoff.save(ignore_permissions=True)
+    with handoff_service_write(handoff):
+        handoff.save(ignore_permissions=True)

@@ -2,19 +2,23 @@ import frappe
 from frappe import _
 from frappe.model.document import Document
 
-from asia_hms_integration.handoff_guard import changed_protected_fields
-
 
 class ASIARxHandoff(Document):
     """Pharmacist-facing minimal handoff; no automatic dispensing or invoicing."""
 
     def validate(self):
-        if frappe.flags.get("asia_invoice_draft_write"):
+        if frappe.flags.get("asia_handoff_service_write") is self:
             return
-        before = self.get_doc_before_save()
-        changed = changed_protected_fields(before.as_dict() if before else None, self.as_dict())
-        if changed:
-            frappe.throw(
-                _("Invoice draft fields are server-controlled and cannot be edited: {0}").format(", ".join(changed)),
-                frappe.PermissionError,
-            )
+        frappe.throw(
+            _("Prescription handoffs are maintained by the encounter and pharmacy workflow."),
+            frappe.PermissionError,
+        )
+
+    def on_trash(self):
+        frappe.throw(_("Retain prescription handoffs for reconciliation."), frappe.PermissionError)
+
+    def before_rename(self, old, new, merge=False):
+        frappe.throw(_("Prescription handoffs cannot be renamed or merged."), frappe.PermissionError)
+
+    def validate_share(self, share):
+        frappe.throw(_("Prescription handoffs cannot be shared directly."), frappe.PermissionError)

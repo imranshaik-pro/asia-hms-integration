@@ -1,0 +1,112 @@
+{
+ "doctype": "DocType",
+ "name": "ASIA Dispensing Ownership",
+ "module": "ASIA HMS Integration",
+ "autoname": "hash",
+ "allow_rename": 0,
+ "is_submittable": 0,
+ "track_changes": 1,
+ "field_order": [
+  "request_identity",
+  "voucher_identity",
+  "owner_identity",
+  "owner_type",
+  "owner_name",
+  "handoff",
+  "request_key",
+  "payload_hash",
+  "voucher_type",
+  "voucher_name"
+ ],
+ "fields": [
+  {
+   "fieldname": "request_identity",
+   "fieldtype": "Data",
+   "label": "Request Identity",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "voucher_identity",
+   "fieldtype": "Data",
+   "label": "Voucher Identity",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "owner_identity",
+   "fieldtype": "Data",
+   "label": "Owner Identity",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "owner_type",
+   "fieldtype": "Link",
+   "label": "Owner Type",
+   "options": "DocType",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "owner_name",
+   "fieldtype": "Dynamic Link",
+   "label": "Owner Name",
+   "options": "owner_type",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "handoff",
+   "fieldtype": "Link",
+   "label": "Handoff",
+   "options": "ASIA Rx Handoff",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "request_key",
+   "fieldtype": "Data",
+   "label": "Request Key",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "payload_hash",
+   "fieldtype": "Data",
+   "label": "Payload Hash",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "voucher_type",
+   "fieldtype": "Link",
+   "label": "Voucher Type",
+   "options": "DocType",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "voucher_name",
+   "fieldtype": "Dynamic Link",
+   "label": "Voucher Name",
+   "options": "voucher_type",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  }
+ ],
+ "permissions": []
+}

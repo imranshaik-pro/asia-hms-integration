@@ -14,6 +14,14 @@ before_install = "asia_hms_integration.setup.before_install"
 after_install = "asia_hms_integration.setup.after_install"
 after_migrate = "asia_hms_integration.setup.after_migrate"
 
+permission_query_conditions = {
+    "ASIA Rx Handoff": "asia_hms_integration.handoff_permissions.handoff_query",
+}
+
+has_permission = {
+    "ASIA Rx Handoff": "asia_hms_integration.handoff_permissions.handoff_permission",
+}
+
 doc_events = {
     "Patient Encounter": {
         "on_submit": "asia_hms_integration.handoff.on_encounter_submit",
@@ -21,7 +29,10 @@ doc_events = {
     },
     "Sales Invoice": {
         "validate": "asia_hms_integration.invoice_draft.protect_linked_draft",
+        "before_insert": "asia_hms_integration.invoice_draft.block_linked_invoice_copy",
         "before_submit": "asia_hms_integration.invoice_draft.block_linked_invoice_submission",
+        "on_trash": "asia_hms_integration.invoice_draft.block_linked_invoice_removal",
+        "before_rename": "asia_hms_integration.invoice_draft.block_linked_invoice_rename",
     },
 }
 

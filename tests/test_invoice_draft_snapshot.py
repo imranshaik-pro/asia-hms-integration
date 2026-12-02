@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from invoice_draft_snapshot import assert_snapshot_matches, snapshot_hash
+from invoice_draft_snapshot import _digest, _legacy_snapshot, assert_snapshot_matches, snapshot_hash
 
 
 def make_invoice():
@@ -76,6 +76,41 @@ class InvoiceSnapshotTests(unittest.TestCase):
             other["items"][0]["rate"] = bad
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 snapshot_hash(other)
+
+    def test_v2_detects_fields_omitted_by_legacy_hash(self):
+        changes = {
+            "posting_date": "2026-10-01", "due_date": "2026-10-02", "remarks": "changed",
+            "base_grand_total": "0.0000001", "finance_book": "OTHER", "cost_center": "OTHER",
+            "payment_schedule": [{"payment_amount": 1}], "payments": [{"amount": 1}],
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                assert_snapshot_matches({**self.invoice, field: value}, self.expected)
+
+    def test_v2_protects_site_dimensions_and_bundle_state(self):
+        other = copy.deepcopy(self.invoice)
+        dimensions = ("department", "branch")
+        expected = snapshot_hash(self.invoice, dimensions)
+        assert_snapshot_matches(self.invoice, expected, tuple(reversed(dimensions)))
+        for field in ("department", "serial_and_batch_bundle", "serial_no"):
+            other["items"][0][field] = "CHANGED"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                assert_snapshot_matches(other, expected, dimensions)
+            del other["items"][0][field]
+
+    def test_v2_does_not_round_away_stored_precision(self):
+        other = copy.deepcopy(self.invoice)
+        other["items"][0]["rate"] = "7.8000001"
+        self.assertNotEqual(snapshot_hash(other), self.expected)
+
+    def test_legacy_snapshots_can_only_be_checked_in_explicit_read_mode(self):
+        legacy = _digest(_legacy_snapshot(self.invoice))
+        self.assertTrue(self.expected.startswith("v2:"))
+        assert_snapshot_matches(self.invoice, legacy, allow_legacy=True)
+        with self.assertRaises(ValueError):
+            assert_snapshot_matches(self.invoice, legacy)
+        with self.assertRaises(ValueError):
+            assert_snapshot_matches(self.invoice, "v3:" + legacy, allow_legacy=True)
 
 
 if __name__ == "__main__":

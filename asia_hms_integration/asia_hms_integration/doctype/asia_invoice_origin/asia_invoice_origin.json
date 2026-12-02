@@ -1,0 +1,34 @@
+{
+ "doctype": "DocType",
+ "name": "ASIA Invoice Origin",
+ "module": "ASIA HMS Integration",
+ "autoname": "field:handoff",
+ "field_order": [
+  "handoff",
+  "sales_invoice"
+ ],
+ "fields": [
+  {
+   "fieldname": "handoff",
+   "fieldtype": "Link",
+   "label": "Handoff",
+   "options": "ASIA Rx Handoff",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "sales_invoice",
+   "fieldtype": "Link",
+   "label": "Sales Invoice",
+   "options": "Sales Invoice",
+   "reqd": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "unique": 1
+  }
+ ],
+ "permissions": [],
+ "allow_rename": 0,
+ "track_changes": 1
+}

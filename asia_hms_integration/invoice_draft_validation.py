@@ -63,15 +63,54 @@ def choose_active_price(prices, stock_uom, today):
     return rate
 
 
+def _prescription_rows(rows, identifier, medicine_field):
+    indexed = {}
+    for row in rows:
+        key = row.get(identifier)
+        medicine = row.get(medicine_field)
+        if not key or key in indexed or not medicine:
+            raise ValueError("A prescription row is unidentified, duplicated, or lacks a stock Item.")
+        indexed[key] = (medicine, row.get("dosage") or "", row.get("period") or "")
+    return indexed
+
+
+def assert_source_prescription(encounter, handoff):
+    """Require an exact match of outpatient prescription rows and stable identities."""
+    if (
+        encounter.get("inpatient_record")
+        or not encounter.get("patient")
+        or encounter.get("patient") != handoff.get("patient")
+        or encounter.get("practitioner") != handoff.get("practitioner")
+    ):
+        raise ValueError("Handoff identity differs from the outpatient prescription.")
+    source = _prescription_rows(encounter.get("drug_prescription") or [], "name", "drug_code")
+    reviewed = _prescription_rows(handoff.get("items") or [], "source_row", "medication_item")
+    if not source or source != reviewed:
+        raise ValueError("Handoff rows differ from the source prescription.")
+
+
 def assert_draft_safety(doc):
     """Reject any billing/stock/payment behaviour beyond an inert tax-pending draft."""
     if doc.get("docstatus") not in (None, 0):
         raise ValueError("The ASIA invoice must remain a draft.")
     if doc.get("update_stock") or doc.get("is_pos"):
         raise ValueError("Draft invoices cannot update stock or use POS.")
-    if doc.get("taxes"):
+    if doc.get("taxes") or doc.get("taxes_and_charges"):
         raise ValueError("Tax rows must not be used until Stage B is reviewed.")
-    if _decimal(doc.get("total_taxes_and_charges") or 0) != 0:
+    if any(_decimal(doc.get(field) or 0) != 0 for field in (
+        "total_taxes_and_charges", "base_total_taxes_and_charges",
+    )):
         raise ValueError("Unexpected tax calculation on tax-pending draft.")
-    if _decimal(doc.get("paid_amount") or 0) != 0 or doc.get("advances"):
+    if doc.get("is_return") or doc.get("is_debit_note") or doc.get("return_against"):
+        raise ValueError("Draft invoices cannot be returns or debit notes.")
+    if doc.get("packed_items") or any(row.get("serial_and_batch_bundle") for row in doc.get("items") or []):
+        raise ValueError("Draft invoices cannot attach a stock bundle.")
+    if (
+        _decimal(doc.get("paid_amount") or 0) != 0
+        or _decimal(doc.get("base_paid_amount") or 0) != 0
+        or _decimal(doc.get("write_off_amount") or 0) != 0
+        or _decimal(doc.get("base_write_off_amount") or 0) != 0
+        or doc.get("advances")
+        or doc.get("payments")
+    ):
         raise ValueError("Draft invoices cannot record or allocate payments.")

@@ -12,19 +12,25 @@ import frappe
 from frappe import _
 from frappe.utils import getdate, nowdate, now_datetime
 
+from erpnext.accounts.doctype.accounting_dimension.accounting_dimension import get_accounting_dimensions
 from erpnext.stock.doctype.batch.batch import get_batch_qty
 
-from asia_hms_integration.api import _require_roles, _settings
+from asia_hms_integration.api import _require_handoff_sharing, _require_roles, _settings
+from asia_hms_integration.dispensing_stock_validation import has_sufficient_observed_stock
+from asia_hms_integration.handoff_transaction import handoff_service_write, lock_prescription
 from asia_hms_integration.invoice_draft_validation import (
     assert_draft_safety,
+    assert_source_prescription,
     choose_active_price,
     positive_quantity,
 )
 from asia_hms_integration.invoice_draft_snapshot import assert_snapshot_matches, snapshot_hash
+from asia_hms_integration.invoice_origin import DOCTYPE as ORIGIN_DOCTYPE, record_origin, require_matching_origin
 
 # Known staging configuration, not a GST/tax policy. Change only after review.
 DEMO_PRICE_LIST = "Standard Selling"
 MAX_INVOICE_LINES = 30
+STAGE_A_WARNING = "ASIA DEMO ONLY | TAX REVIEW PENDING | NOT A FINAL BILL."
 
 
 def _linked_draft_response(handoff, invoice, reused=False):
@@ -49,7 +55,9 @@ def _linked_draft_response(handoff, invoice, reused=False):
         frappe.throw(_(str(exc)))
     if reused:
         try:
-            assert_snapshot_matches(invoice, handoff.get("invoice_snapshot_hash"))
+            assert_snapshot_matches(
+                invoice, handoff.get("invoice_snapshot_hash"), get_accounting_dimensions(), allow_legacy=True
+            )
         except ValueError as exc:
             frappe.throw(_(str(exc)))
     return {
@@ -161,10 +169,10 @@ def _draft_items(handoff, settings, currency):
 
     # Fresh observations only; they are NOT reservations or physical confirmation.
     for (code, batch_no), qty in by_batch.items():
-        actual = Decimal(str(get_batch_qty(
+        actual = get_batch_qty(
             batch_no=batch_no, warehouse=settings.pharmacy_warehouse, item_code=code
-        ) or 0))
-        if not actual.is_finite() or qty > max(actual, Decimal(0)):
+        )
+        if not has_sufficient_observed_stock(qty, actual):
             frappe.throw(_("Insufficient current batch stock for {0}/{1}.").format(code, batch_no))
 
     for code, qty in by_item.items():
@@ -172,9 +180,7 @@ def _draft_items(handoff, settings, currency):
             "Bin", {"item_code": code, "warehouse": settings.pharmacy_warehouse},
             ["actual_qty", "reserved_qty"], as_dict=True,
         )
-        actual = Decimal(str(bin_row.actual_qty or 0)) if bin_row else Decimal(0)
-        reserved = Decimal(str(bin_row.reserved_qty or 0)) if bin_row else Decimal(0)
-        if not actual.is_finite() or not reserved.is_finite() or qty > max(actual - reserved, Decimal(0)):
+        if not bin_row or not has_sufficient_observed_stock(qty, bin_row.actual_qty, bin_row.reserved_qty):
             frappe.throw(_("Insufficient current unreserved warehouse stock for {0}.").format(code))
 
     return line_items
@@ -185,48 +191,22 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
     """Create (once) an inert, visibly tax-pending pre-tax estimate."""
     _require_roles({"ASIA Pharmacist"})
     settings = _settings()
-    if not settings.enable_rx_handoff or not settings.sharing_policy_approved:
-        frappe.throw(_("Prescription handoff or data-sharing approval is disabled."))
+    _require_handoff_sharing(settings)
     if demo_acknowledged not in (1, "1", True):
         frappe.throw(_("Acknowledge this is tax-pending draft preparation only."))
     if not isinstance(handoff_name, str) or not handoff_name.strip():
         frappe.throw(_("Specify a prescription handoff."))
 
-    # Serializes concurrent button presses; no inventory locks/reservations occur.
-    # Nothing has been written yet. End the read snapshot opened by the checks above
-    # so the locked read below sees a draft committed by a concurrent request.
-    frappe.db.rollback()
-    try:
-        locked = frappe.db.sql(
-            "SELECT name FROM `tabASIA Rx Handoff` WHERE name = %s FOR UPDATE",
-            (handoff_name,),
-        )
-    except (frappe.exceptions.QueryTimeoutError, frappe.exceptions.QueryDeadlockError):
-        frappe.db.rollback()
-        frappe.throw(_("Another request is preparing a draft for this prescription. Wait a moment, then reopen the handoff."))
-    if not locked:
-        frappe.throw(_("Prescription handoff not found."), frappe.DoesNotExistError)
-    handoff = frappe.get_doc("ASIA Rx Handoff", handoff_name)
-    if not frappe.has_permission(
-        "ASIA Rx Handoff", "read", doc=handoff, user=frappe.session.user
-    ):
-        frappe.throw(_("No permission to prepare a draft for this handoff."), frappe.PermissionError)
-    if (
-        handoff.pharmacy_company != settings.pharmacy_company
-        or handoff.clinic_company != settings.clinic_company
-    ):
-        frappe.throw(_("Handoff companies do not match the approved settings."), frappe.PermissionError)
+    encounter, handoff = lock_prescription(handoff_name, settings)
     if handoff.status != "Batch Data Reviewed" or not (
         handoff.quantity_reviewed_at and handoff.batch_reviewed_at and handoff.batch_stock_checked_at
     ):
         frappe.throw(_("Complete quantity and demo batch data review before drafting."))
 
-    encounter = frappe.db.get_value(
-        "Patient Encounter", handoff.source_encounter,
-        ["docstatus", "company"], as_dict=True,
-    )
-    if not encounter or encounter.docstatus != 1 or encounter.company != settings.clinic_company:
-        frappe.throw(_("The source encounter must remain submitted by the clinic."))
+    try:
+        assert_source_prescription(encounter, handoff)
+    except ValueError as exc:
+        frappe.throw(_(str(exc)))
 
     customer = frappe.db.get_value("Patient", handoff.patient, "customer")
     customer_row = frappe.db.get_value(
@@ -235,9 +215,10 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
     if not customer_row or customer_row.disabled:
         frappe.throw(_("The Patient must link to an enabled ERPNext Customer."))
 
-    if handoff.draft_sales_invoice:
+    origin_invoice = require_matching_origin(handoff)
+    if origin_invoice:
         try:
-            invoice = frappe.get_doc("Sales Invoice", handoff.draft_sales_invoice)
+            invoice = frappe.get_doc("Sales Invoice", origin_invoice, for_update=True)
         except frappe.DoesNotExistError:
             frappe.throw(_("Linked draft is missing; administrator review is required."))
         return _linked_draft_response(handoff, invoice, reused=True)
@@ -267,12 +248,12 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
         item["cost_center"] = cost_center
 
     today = nowdate()
-    invoice = frappe.get_doc({
+    invoice_values = {
         "doctype": "Sales Invoice",
         "company": settings.pharmacy_company,
         "customer": customer,
         "patient": handoff.patient,
-        "patient_name": handoff.patient_name,
+        "patient_name": encounter.patient_name,
         "ref_practitioner": handoff.practitioner,
         "posting_date": today,
         "due_date": today,
@@ -280,30 +261,30 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
         "debit_to": company.default_receivable_account,
         "selling_price_list": DEMO_PRICE_LIST,
         "set_warehouse": settings.pharmacy_warehouse,
+        "docstatus": 0,
         "is_pos": 0,
         "update_stock": 0,
         "taxes": [],
         "items": line_items,
         "remarks": (
-            "ASIA DEMO ONLY | TAX REVIEW PENDING | NOT A FINAL BILL. "
-            "Source handoff: {0}. Pre-tax estimate only. Physical packs have NOT "
+            STAGE_A_WARNING + " Source handoff: {0}. Pre-tax estimate only. Physical packs have NOT "
             "been independently inspected; no stock is reserved, billed or dispensed. "
             "SUBMISSION IS BLOCKED pending a separately approved Stage B."
         ).format(handoff.name),
-    })
-    acting_user = frappe.session.user
-    frappe.set_user("Administrator")
+    }
+    # Only this server-built document bypasses the generic invoice Create check.
+    invoice = frappe.get_doc(invoice_values)
+    prior_insert = frappe.flags.get("asia_invoice_insert_doc")
+    frappe.flags.asia_invoice_insert_doc = invoice
     try:
         invoice.insert(ignore_permissions=True)
     finally:
-        frappe.set_user(acting_user)
-    frappe.db.set_value(
-        "Sales Invoice", invoice.name,
-        {"owner": acting_user, "modified_by": acting_user},
-        update_modified=False,
-    )
-    invoice.owner = acting_user
-    invoice.modified_by = acting_user
+        frappe.flags.asia_invoice_insert_doc = prior_insert
+    invoice = frappe.get_doc("Sales Invoice", invoice.name)
+    for field in ("company", "customer", "patient", "ref_practitioner", "currency",
+                  "debit_to", "selling_price_list", "set_warehouse", "posting_date", "due_date", "remarks"):
+        if str(invoice.get(field) or "") != str(invoice_values[field] or ""):
+            frappe.throw(_("Invoice header changed during draft creation."))
 
     try:
         assert_draft_safety(invoice)
@@ -318,20 +299,19 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
             or actual.warehouse != expected["warehouse"]
             or Decimal(str(actual.qty)) != Decimal(str(expected["qty"]))
             or Decimal(str(actual.rate)) != Decimal(str(expected["rate"]))
+            or Decimal(str(actual.price_list_rate)) != Decimal(str(expected["price_list_rate"]))
             or actual.serial_and_batch_bundle
         ):
             frappe.throw(_("Invoice values changed during draft creation; review configuration."))
 
+    record_origin(handoff.name, invoice.name)
     handoff.draft_sales_invoice = invoice.name
     handoff.invoice_drafted_by = frappe.session.user
     handoff.invoice_drafted_at = now_datetime()
     handoff.invoice_tax_review_pending = 1
-    handoff.invoice_snapshot_hash = snapshot_hash(frappe.get_doc("Sales Invoice", invoice.name))
-    frappe.flags.asia_invoice_draft_write = True
-    try:
+    handoff.invoice_snapshot_hash = snapshot_hash(invoice, get_accounting_dimensions())
+    with handoff_service_write(handoff):
         handoff.save(ignore_permissions=True)
-    finally:
-        frappe.flags.asia_invoice_draft_write = False
     handoff.add_comment(
         "Info",
         text="Demo draft Sales Invoice {0} prepared for tax review only. "
@@ -340,26 +320,66 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
     return _linked_draft_response(handoff, invoice)
 
 
-def protect_linked_draft(doc, method=None):
-    """Every normal Sales Invoice save respects the no-stock/no-charge draft invariant."""
-    if not doc.name:
-        return
-    linked = frappe.db.get_value(
-        "ASIA Rx Handoff", {"draft_sales_invoice": doc.name},
-        ["name", "invoice_snapshot_hash"], as_dict=True,
+def _draft_link(name):
+    if not name:
+        return None
+    fields = ["name", "invoice_snapshot_hash"]
+    origin = frappe.db.get_value(ORIGIN_DOCTYPE, {"sales_invoice": name}, "handoff")
+    if origin:
+        linked = frappe.db.get_value(
+            "ASIA Rx Handoff", {"name": origin, "draft_sales_invoice": name}, fields, as_dict=True,
+        )
+        # Keep lifecycle guards active even if the handoff or backlink is missing.
+        return linked or frappe._dict(name=origin, invoice_snapshot_hash=None)
+    return frappe.db.get_value(
+        "ASIA Rx Handoff", {"draft_sales_invoice": name}, fields, as_dict=True,
     )
+
+
+def _marked_draft(doc):
+    return bool(doc and STAGE_A_WARNING in (doc.get("remarks") or ""))
+
+
+def _block_lifecycle():
+    frappe.throw(_("Retain the ASIA Stage A draft for controlled reconciliation."), frappe.PermissionError)
+
+
+def block_linked_invoice_copy(doc, method=None):
+    if frappe.flags.get("asia_invoice_insert_doc") is doc:
+        return
+    if _marked_draft(doc) or any(_draft_link(doc.get(field)) for field in ("amended_from", "return_against")):
+        _block_lifecycle()
+
+
+def block_linked_invoice_removal(doc, method=None):
+    if _marked_draft(doc) or _draft_link(doc.name):
+        _block_lifecycle()
+
+
+def block_linked_invoice_rename(doc, method, old, new, merge=False):
+    block_linked_invoice_removal(doc)
+    if merge and new and frappe.db.exists("Sales Invoice", new):
+        block_linked_invoice_removal(frappe.get_doc("Sales Invoice", new))
+
+
+def protect_linked_draft(doc, method=None):
+    """Protect linked drafts and quarantine marked invoices with broken links."""
+    linked = _draft_link(doc.name)
     if not linked:
+        if frappe.flags.get("asia_invoice_insert_doc") is not doc and (
+            _marked_draft(doc) or _marked_draft(doc.get_doc_before_save())
+        ):
+            _block_lifecycle()
         return
     try:
         assert_draft_safety(doc)
-        assert_snapshot_matches(doc, linked.invoice_snapshot_hash)
+        assert_snapshot_matches(doc, linked.invoice_snapshot_hash, get_accounting_dimensions())
     except ValueError as exc:
         frappe.throw(_(str(exc)), frappe.PermissionError)
 
 
 def block_linked_invoice_submission(doc, method=None):
-    """Fail closed on all standard ERPNext submit paths until Stage B exists."""
-    if doc.name and frappe.db.exists("ASIA Rx Handoff", {"draft_sales_invoice": doc.name}):
+    if _marked_draft(doc) or _draft_link(doc.name):
         frappe.throw(
             _("ASIA demo invoice submission is disabled. Taxes and physical dispensing "
               "are pending a separately approved Stage B."),
