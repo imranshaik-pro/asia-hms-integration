@@ -1,0 +1,56 @@
+name: Native Stage A acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      approval:
+        description: 'After owner approval and allowance check, enter APPROVED_STAGE_A_AND_SYNTHETIC_RESTORE'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asia-hms-native-stage-a
+  cancel-in-progress: false
+
+jobs:
+  native-stage-a:
+    if: >-
+      github.repository == 'imranshaik-pro/asia-hms-integration' &&
+      github.ref == 'refs/heads/test/native-stage-a' &&
+      github.run_attempt == '1' &&
+      inputs.approval == 'APPROVED_STAGE_A_AND_SYNTHETIC_RESTORE'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check hosted runner capacity and tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          cpus=$(nproc)
+          ram_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+          free_kib=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          docker_root=$(docker info --format '{{.DockerRootDir}}')
+          docker_kib=$(sudo df -Pk "$docker_root" | awk 'NR==2 {print $4}')
+          printf 'CPU=%s available_KiB=%s workspace_KiB=%s docker_KiB=%s\n' "$cpus" "$ram_kib" "$free_kib" "$docker_kib"
+          test "$cpus" -ge 2
+          test "$ram_kib" -ge 4194304
+          test "$free_kib" -ge 12582912
+          test "$docker_kib" -ge 12582912
+          for tool in git tar gzip openssl docker pkg-config; do command -v "$tool" >/dev/null; done
+          sudo apt-get update -q
+          for pkg in mariadb-client libmariadb-dev-compat redis-tools; do apt-cache show "$pkg" >/dev/null; done
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.14.10'
+      - uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
+        with:
+          node-version: '24.13.0'
+      - name: Verify R8 checkout and run disposable acceptance
+        shell: bash
+        run: bash acceptance/release-qa/native-stage-a.sh
