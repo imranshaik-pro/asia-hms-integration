@@ -104,3 +104,6 @@ PY
   fi
   (cd sites && ../env/bin/python -B "$source_tree/acceptance/release-qa/native-stage-a-smoke.py" "$site")
 done
+
+bench_python="$PWD/env/bin/python"
+(cd sites && "$bench_python" -B "$source_tree/acceptance/release-qa/native-stage-a-functional.py" "$source_site")

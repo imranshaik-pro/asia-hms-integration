@@ -1,0 +1,305 @@
+"""Stage A functional acceptance on a job-owned synthetic Frappe site."""
+
+import os
+import re
+import secrets
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from decimal import Decimal
+from threading import Barrier
+from unittest.mock import patch
+
+import frappe
+from frappe.app import application
+from frappe.model.base_document import get_controller
+from frappe.utils import add_days, nowdate
+from werkzeug.test import Client
+
+from asia_hms_integration import batch_review, invoice_draft
+
+
+HANDOFF = "ASIA Rx Handoff"
+ORIGIN = "ASIA Invoice Origin"
+INVOICE = "Sales Invoice"
+LEDGERS = ("GL Entry", "Stock Ledger Entry", "Payment Ledger Entry",
+           "Stock Reservation Entry", "Serial and Batch Bundle")
+QUANTITY, RATE, AVAILABLE = 2, 25, 20
+
+
+@contextmanager
+def site_connection(site):
+    frappe.init(site=site)
+    try:
+        if frappe.conf.db_host != "127.0.0.1":
+            raise RuntimeError("A job-local database is required.")
+        frappe.connect()
+        frappe.set_user("Administrator")
+        yield
+    finally:
+        frappe.destroy()
+
+
+def insert(doctype, **fields):
+    return frappe.get_doc({"doctype": doctype, **fields}).insert()
+
+
+def actor(label, role=None):
+    email = f"asia-native-{label}@example.invalid"
+    key, secret = secrets.token_hex(12), secrets.token_hex(16)
+    user = frappe.get_doc({
+        "doctype": "User", "email": email, "first_name": f"ASIA CI {label}",
+        "user_type": "System User" if role else "Website User",
+        "send_welcome_email": 0, "api_key": key, "api_secret": secret,
+    })
+    if role:
+        user.append("roles", {"role": role})
+    user.insert()
+    return email, f"token {key}:{secret}"
+
+
+def seed_fixtures(site):
+    with site_connection(site):
+        clinic, pharmacy = (
+            insert("Company", company_name=f"ASIA CI {label}", abbr=abbr,
+                   default_currency="INR", country="India", chart_of_accounts="Standard",
+                   create_chart_of_accounts_based_on="Standard Template")
+            for label, abbr in (("Clinic", "ACL"), ("Pharmacy", "APH"))
+        )
+        warehouse = frappe.db.get_value("Warehouse", {"company": pharmacy.name, "is_group": 0}, "name")
+        assert warehouse, "The synthetic pharmacy needs an ERPNext leaf warehouse."
+        frappe.db.set_single_value("Global Defaults", "default_company", pharmacy.name)
+        frappe.db.set_single_value("Global Defaults", "default_currency", "INR")
+        frappe.db.set_single_value("ASIA Integration Settings", {
+            "enabled": 1, "enable_rx_handoff": 1, "sharing_policy_approved": 1,
+            "clinic_company": clinic.name, "pharmacy_company": pharmacy.name,
+            "pharmacy_warehouse": warehouse,
+        })
+        price_list = frappe.get_doc("Price List", "Standard Selling")
+        price_list.update({"currency": "INR", "selling": 1, "enabled": 1}).save()
+        item = insert("Item", item_code="ASIA-CI-MED", item_name="ASIA CI Medicine",
+                      item_group=frappe.db.get_value("Item Group", {"is_group": 0}, "name"),
+                      stock_uom="Nos", is_stock_item=1, has_batch_no=1, has_expiry_date=1)
+        expiry = str(add_days(nowdate(), 30))
+        batch = insert("Batch", batch_id="ASIA-CI-LOT", item=item.name,
+                       manufacturing_date=nowdate(), expiry_date=expiry)
+        insert("Item Price", item_code=item.name, price_list=price_list.name, uom="Nos",
+               price_list_rate=RATE, valid_from=nowdate())
+        bin_filters = {"item_code": item.name, "warehouse": warehouse}
+        bin_name = frappe.db.get_value("Bin", bin_filters, "name")
+        if not bin_name:
+            bin_name = insert("Bin", **bin_filters).name
+        # Seed an observation on the disposable site without creating a stock voucher.
+        frappe.db.set_value("Bin", bin_name, {"actual_qty": AVAILABLE, "reserved_qty": 0})
+
+        customer = insert("Customer", customer_name="ASIA CI Billing Patient", customer_type="Individual",
+                          customer_group=frappe.db.get_value("Customer Group", {"is_group": 0}, "name"),
+                          territory=frappe.db.get_value("Territory", {"is_group": 0}, "name"))
+        gender = frappe.db.get_value("Patient", {"first_name": "ASIA CI Synthetic " + os.environ["GITHUB_RUN_ID"]}, "sex")
+        assert gender, "The previously verified source smoke Patient is required."
+        patient = insert("Patient", first_name="ASIA CI Billing Patient", sex=gender, customer=customer.name)
+        practitioner = insert("Healthcare Practitioner", first_name="ASIA CI Prescriber")
+        appointment_type = insert("Appointment Type", appointment_type="ASIA CI Outpatient")
+
+        duration = frappe.db.get_value("Prescription Duration", {"number": 2, "period": "Day"}, "name")
+        if not duration:
+            duration = insert("Prescription Duration", number=2, period="Day").name
+        dosage_form = insert("Dosage Form", dosage_form="ASIA CI Tablet").name
+
+        handoffs = {}
+        for label in ("creation", "denial", "concurrent", "rollback"):
+            encounter = insert(
+                "Patient Encounter", patient=patient.name, company=clinic.name, practitioner=practitioner.name,
+                appointment_type=appointment_type.name,
+                drug_prescription=[{
+                    "drug_code": item.name, "drug_name": item.item_name, "period": duration,
+                    "dosage_form": dosage_form, "dosage_by_interval": 1, "interval": 1, "interval_uom": "Day",
+                }],
+            )
+            encounter.submit()
+            name = frappe.db.get_value(HANDOFF, {"source_encounter": encounter.name}, "name")
+            assert name, "Native encounter submission did not generate a handoff."
+            handoff = frappe.get_doc(HANDOFF, name)
+            assert handoff.status == "Pending" and len(handoff.items) == 1
+            assert handoff.items[0].source_row == encounter.drug_prescription[0].name
+            handoffs[label] = (name, handoff.items[0].name)
+        pharmacist, pharmacist_auth = actor("pharmacist", "ASIA Pharmacist")
+        _, outsider_auth = actor("outsider")
+        frappe.db.commit()
+        return frappe._dict(
+            handoffs=handoffs, pharmacist=pharmacist, pharmacist_auth=pharmacist_auth,
+            outsider_auth=outsider_auth, clinic=clinic.name, pharmacy=pharmacy.name,
+            customer=customer.name, patient=patient.name, item=item.name, batch=batch.name,
+            warehouse=warehouse, expiry=expiry, bin_name=bin_name,
+        )
+
+
+def request(site, method, auth, **payload):
+    response = Client(application).post(
+        "/api/method/asia_hms_integration." + method,
+        base_url=f"http://{site}",
+        headers={"Authorization": auth, "Accept": "application/json"},
+        json=payload,
+    )
+    return response.status_code, response.get_json(silent=True) or {}
+
+
+def required_message(result, label):
+    status, payload = result
+    assert status == 200 and isinstance(payload.get("message"), dict), (
+        f"{label} failed with HTTP {status}, exception type {payload.get('exc_type')}"
+    )
+    return payload["message"]
+
+
+def run(site):
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or os.environ.get("GITHUB_REPOSITORY") != "imranshaik-pro/asia-hms-integration"
+            or os.environ.get("GITHUB_REF") != "refs/heads/test/native-stage-a"
+            or not re.fullmatch(r"[0-9]+", run_id) or site != f"phase2b-{run_id}.test"):
+        raise RuntimeError("Stage A functional acceptance requires the job-owned source site.")
+    fixtures = seed_fixtures(site)
+
+    def draft(label, auth=None):
+        return request(site, "invoice_draft.prepare_invoice_draft",
+                       auth if auth is not None else fixtures.pharmacist_auth,
+                       handoff_name=fixtures.handoffs[label][0], demo_acknowledged=1)
+
+    def stock_observation(*, batch_no, warehouse, item_code):
+        assert (batch_no, warehouse, item_code) == (fixtures.batch, fixtures.warehouse, fixtures.item)
+        return AVAILABLE
+
+    def inventory():
+        return ({table: frappe.db.count(table) for table in LEDGERS},
+                frappe.db.get_value("Bin", fixtures.bin_name, ["actual_qty", "reserved_qty"]))
+
+    def assert_unlinked(label):
+        handoff = frappe.get_doc(HANDOFF, fixtures.handoffs[label][0])
+        assert not (handoff.draft_sales_invoice or handoff.invoice_snapshot_hash
+                    or handoff.invoice_drafted_by or handoff.invoice_tax_review_pending)
+        assert frappe.db.count(ORIGIN, {"handoff": handoff.name}) == 0
+        assert frappe.db.count(INVOICE, {"remarks": ["like", f"%Source handoff: {handoff.name}.%"]}) == 0
+
+    def assert_owned_draft(label, name):
+        handoff = frappe.get_doc(HANDOFF, fixtures.handoffs[label][0])
+        invoice = frappe.get_doc(INVOICE, name)
+        assert handoff.draft_sales_invoice == name and handoff.invoice_tax_review_pending
+        assert handoff.invoice_snapshot_hash and handoff.invoice_drafted_by == fixtures.pharmacist
+        assert frappe.db.get_value(ORIGIN, handoff.name, "sales_invoice") == name
+        assert frappe.db.count(ORIGIN, {"handoff": handoff.name}) == 1
+        assert frappe.db.count(INVOICE, {"remarks": ["like", f"%Source handoff: {handoff.name}.%"]}) == 1
+        assert invoice.owner == fixtures.pharmacist and invoice.docstatus == 0
+        assert (invoice.company, invoice.customer, invoice.patient) == (
+            fixtures.pharmacy, fixtures.customer, fixtures.patient,
+        )
+        assert invoice_draft.STAGE_A_WARNING in invoice.remarks
+        invoice_draft.assert_draft_safety(invoice)
+        assert len(invoice.items) == 1
+        row = invoice.items[0]
+        assert (row.item_code, row.batch_no, row.warehouse) == (
+            fixtures.item, fixtures.batch, fixtures.warehouse,
+        )
+        assert Decimal(str(row.qty)) == QUANTITY and Decimal(str(row.rate)) == RATE
+
+    with site_connection(site):
+        baseline = inventory()
+        assert not any(baseline[0].values()), "Synthetic setup must not post ledger or bundle records."
+        invoice_controller = get_controller(INVOICE)
+        handoff_controller = get_controller(HANDOFF)
+
+    with (patch.object(batch_review, "get_batch_qty", stock_observation),
+          patch.object(invoice_draft, "get_batch_qty", stock_observation)):
+        for name, row in fixtures.handoffs.values():
+            quantity = request(site, "review.confirm_quantities", fixtures.pharmacist_auth, handoff_name=name,
+                               quantities=[{"row_name": row, "quantity": QUANTITY}], review_note="CI quantity")
+            assert required_message(quantity, "Quantity review")["status"] == "Quantity Reviewed"
+            batch = request(site, "batch_review.review_batch_data", fixtures.pharmacist_auth, handoff_name=name,
+                            reviews=[{"row_name": row, "batch_no": fixtures.batch, "observed_expiry": fixtures.expiry}],
+                            review_note="CI batch observation", demo_acknowledged=1)
+            assert required_message(batch, "Batch review")["status"] == "Batch Data Reviewed"
+        print("PASS native encounter handoff and pharmacist quantity/batch review with synthetic stock observation.",
+              flush=True)
+
+        with site_connection(site):
+            frappe.db.set_value(HANDOFF, fixtures.handoffs["denial"][0], "pharmacy_company", fixtures.clinic)
+            frappe.db.commit()
+        for result in (draft("creation", fixtures.outsider_auth), draft("denial")):
+            assert result[0] == 403 and result[1].get("exc_type") == "PermissionError"
+        with site_connection(site):
+            assert_unlinked("creation")
+            assert_unlinked("denial")
+        print("PASS native role and cross-company permission denials without side effects.", flush=True)
+
+        created = required_message(draft("creation"), "Authorized draft")
+        reused = required_message(draft("creation"), "Idempotent draft")
+        assert created["already_created"] is False and reused["already_created"] is True
+        assert created["name"] == reused["name"]
+        assert created["tax_review_pending"] and created["submission_blocked"]
+        with site_connection(site):
+            assert_owned_draft("creation", created["name"])
+            invoice = frappe.get_doc(INVOICE, created["name"])
+            try:
+                invoice.run_method("before_submit")
+            except frappe.PermissionError:
+                pass
+            else:
+                raise AssertionError("The linked draft submission hook did not deny the request.")
+            invoice.update_stock = 1
+            try:
+                invoice.save()
+            except frappe.PermissionError:
+                pass
+            else:
+                raise AssertionError("A linked draft allowed a stock-affecting edit.")
+            finally:
+                frappe.db.rollback()
+            assert_owned_draft("creation", created["name"])
+        print("PASS linked draft submission hook and stock-edit guard.", flush=True)
+        print("PASS one tax-pending stock-neutral draft with stable native invoice and origin ownership.", flush=True)
+
+        barrier = Barrier(2, timeout=15)
+
+        def compete():
+            barrier.wait()
+            return required_message(draft("concurrent"), "Concurrent draft request")
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            workers = [pool.submit(compete) for _ in range(2)]
+            attempts = [worker.result(timeout=90) for worker in workers]
+        assert len({attempt["name"] for attempt in attempts}) == 1
+        assert sorted(attempt["already_created"] for attempt in attempts) == [False, True]
+        with site_connection(site):
+            assert_owned_draft("concurrent", attempts[0]["name"])
+        print("PASS concurrent native requests resolved to one draft and one origin.", flush=True)
+
+        observed = []
+        add_comment = handoff_controller.add_comment
+
+        def fail_after_link(handoff, *args, **kwargs):
+            result = add_comment(handoff, *args, **kwargs)
+            if handoff.name == fixtures.handoffs["rollback"][0] and handoff.draft_sales_invoice:
+                assert frappe.db.get_value(ORIGIN, handoff.name, "sales_invoice") == handoff.draft_sales_invoice
+                observed.append(handoff.draft_sales_invoice)
+                frappe.throw("ASIA CI injected failure after invoice, origin, backlink and audit writes")
+            return result
+
+        with patch.object(handoff_controller, "add_comment", fail_after_link):
+            status, _ = draft("rollback")
+        assert status >= 400 and len(observed) == 1
+        with site_connection(site):
+            assert_unlinked("rollback")
+            assert not frappe.db.exists(INVOICE, observed[0])
+            assert not frappe.db.exists("Sales Invoice Item", {"parent": observed[0]})
+            assert not frappe.db.exists("Comment", {
+                "reference_doctype": HANDOFF, "reference_name": fixtures.handoffs["rollback"][0],
+                "content": ["like", f"%{observed[0]}%"],
+            })
+            assert inventory() == baseline
+        print("PASS linked-draft request rollback left no invoice, item, origin, backlink or audit orphan.", flush=True)
+        print("PASS ledger counts and observed aggregate stock stayed unchanged.", flush=True)
+
+
+if __name__ == "__main__":
+    run(sys.argv[1])
