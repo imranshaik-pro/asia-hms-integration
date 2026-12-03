@@ -16,6 +16,26 @@ def select_synthetic_gender():
     return frappe.get_doc({"doctype": "Gender", "gender": "ASIA CI Synthetic"}).insert().name
 
 
+def register_synthetic_patient(marker):
+    registration_tables = {
+        "patients": "Patient", "encounters": "Patient Encounter",
+        "handoffs": "ASIA Rx Handoff", "invoices": "Sales Invoice",
+    }
+    before_registration = {
+        key: frappe.db.count(doctype) for key, doctype in registration_tables.items()
+    }
+    gender = select_synthetic_gender()
+    frappe.get_doc({"doctype": "Patient", "first_name": marker, "sex": gender}).insert()
+    registration_delta = {
+        key: frappe.db.count(doctype) - before_registration[key]
+        for key, doctype in registration_tables.items()
+    }
+    assert registration_delta == {"patients": 1, "encounters": 0, "handoffs": 0, "invoices": 0}
+    frappe.db.commit()
+    print("Stage A native case REG-01: " + json.dumps(registration_delta, sort_keys=True), flush=True)
+    return gender
+
+
 def run(site):
     run_id = os.environ["GITHUB_RUN_ID"]
     if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -42,22 +62,7 @@ def run(site):
             gender = frappe.db.get_value("Patient", {"first_name": marker}, "sex")
             assert gender and frappe.db.exists("Gender", gender)
         else:
-            registration_tables = {
-                "patients": "Patient", "encounters": "Patient Encounter",
-                "handoffs": "ASIA Rx Handoff", "invoices": "Sales Invoice",
-            }
-            before_registration = {
-                key: frappe.db.count(doctype) for key, doctype in registration_tables.items()
-            }
-            gender = select_synthetic_gender()
-            frappe.get_doc({"doctype": "Patient", "first_name": marker, "sex": gender}).insert()
-            registration_delta = {
-                key: frappe.db.count(doctype) - before_registration[key]
-                for key, doctype in registration_tables.items()
-            }
-            assert registration_delta == {"patients": 1, "encounters": 0, "handoffs": 0, "invoices": 0}
-            frappe.db.commit()
-            print("Stage A native case REG-01: " + json.dumps(registration_delta, sort_keys=True), flush=True)
+            gender = register_synthetic_patient(marker)
 
         tables = (
             "Sales Invoice", "GL Entry", "Stock Ledger Entry", "Payment Ledger Entry",

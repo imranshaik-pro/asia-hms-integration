@@ -1,11 +1,16 @@
 """Focused tests for the disposable MariaDB deadlock report sanitizer."""
 
+import ast
+import contextlib
+import io
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 
 PARSER = Path(__file__).with_name("native-stage-a-deadlock.py")
@@ -82,6 +87,69 @@ class DeadlockReportTests(unittest.TestCase):
             self.assertNotIn(value, result.stdout)
         self.assertIn('"owner_transaction": 102', result.stdout)
         self.assertEqual(result.stderr, "")
+
+
+class ConflictCodeTests(unittest.TestCase):
+    def setUp(self):
+        # Execute the hosted hooks with controlled dependencies and no Bench site.
+        source = Path(__file__).with_name("native-stage-a-functional.py")
+        tree = ast.parse(source.read_bytes())
+        names = {"maria_conflict_code", "diagnose_contention", "observe_request_session"}
+        hooks = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.conflict = type("QueryDeadlockError", (Exception,), {})
+        self.original = Mock(return_value=object())
+        self.signal = Mock()
+        self.db = Mock()
+        self.session = SimpleNamespace(id=40)
+        self.execute_cmd = Mock(return_value=object())
+        self.scope = dict(
+            frappe=SimpleNamespace(QueryDeadlockError=self.conflict, db=self.db),
+            request_session=self.session, deadlock_signal=self.signal,
+            diagnose_authorized_draft=self.original, execute_cmd=self.execute_cmd,
+        )
+        exec(compile(ast.Module(body=hooks, type_ignores=[]), str(source), "exec"), self.scope)
+
+    def diagnose(self, exception):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertIs(self.scope["diagnose_contention"](exception), self.original.return_value)
+        self.original.assert_called_with(exception)
+        return output.getvalue()
+
+    def test_1020_reports_code_without_triggering_the_deadlock_observer(self):
+        error = self.conflict("private wrapper content")
+        error.__cause__ = RuntimeError(1020, "private SQL and credential")
+        self.assertEqual(self.diagnose(error), "Stage A MariaDB conflict session=40 code=1020\n")
+        self.signal.with_suffix.assert_not_called()
+
+    def test_1213_signals_only_the_numeric_session_and_preserves_response(self):
+        error = self.conflict("private wrapper content")
+        error.__cause__ = RuntimeError(1213, "private SQL and credential")
+        self.assertEqual(self.diagnose(error), "Stage A MariaDB conflict session=40 code=1213\n")
+        self.signal.with_suffix.return_value.write_text.assert_called_once_with("40", encoding="ascii")
+        self.signal.with_suffix.return_value.replace.assert_called_once_with(self.signal)
+
+    def test_unexpected_or_missing_causes_do_not_expose_exception_arguments(self):
+        for cause in (None, RuntimeError(), RuntimeError(1205, "private"), RuntimeError("1213", "private")):
+            with self.subTest(cause=cause):
+                error = self.conflict()
+                error.__cause__ = cause
+                self.assertEqual(self.diagnose(error), "Stage A MariaDB conflict session=40 code=unavailable\n")
+        self.signal.with_suffix.assert_not_called()
+        self.assertEqual(self.diagnose(ValueError("private raw value")), "")
+
+    def test_request_observation_uses_only_read_only_session_metadata(self):
+        self.db.sql.return_value = [("REPEATABLE-READ", 1, 45)]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertIs(self.scope["observe_request_session"]("guarded.method"), self.execute_cmd.return_value)
+        self.db.sql.assert_called_once_with(
+            "SELECT @@SESSION.transaction_isolation, @@SESSION.innodb_snapshot_isolation, CONNECTION_ID()"
+        )
+        self.execute_cmd.assert_called_once_with("guarded.method")
+        self.assertEqual(output.getvalue(),
+                         "Stage A request session 45 isolation=REPEATABLE-READ snapshot_isolation=1\n")
+        self.assertEqual(self.session.id, 45)
 
 
 if __name__ == "__main__":

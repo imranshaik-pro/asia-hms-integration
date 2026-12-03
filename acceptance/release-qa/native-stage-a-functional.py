@@ -426,17 +426,18 @@ def run(site, deadlock_signal):
             return execute_cmd(cmd)
 
         def diagnose_contention(exc):
-            if isinstance(exc, frappe.QueryDeadlockError):
-                code = maria_conflict_code(exc)
-                detail = code if code is not None else "unavailable"
-                print(f"Stage A MariaDB conflict code={detail}", flush=True)
-            else:
-                code = None
-            if isinstance(exc, frappe.QueryDeadlockError) and code != 1020 and hasattr(request_session, "id"):
-                # Publish just the victim connection ID, before normal error handling.
+            if not isinstance(exc, frappe.QueryDeadlockError):
+                return diagnose_authorized_draft(exc)
+
+            code = maria_conflict_code(exc)
+            session_id = getattr(request_session, "id", None)
+            detail = code if code is not None else "unavailable"
+            print(f"Stage A MariaDB conflict session={session_id} code={detail}", flush=True)
+            if code == 1213 and session_id is not None:
+                # Collect an InnoDB report only for the native deadlock code.
                 try:
-                    pending = deadlock_signal.with_suffix(f".{request_session.id}.tmp")
-                    pending.write_text(str(request_session.id), encoding="ascii")
+                    pending = deadlock_signal.with_suffix(f".{session_id}.tmp")
+                    pending.write_text(str(session_id), encoding="ascii")
                     pending.replace(deadlock_signal)
                 except OSError:
                     print("Stage A deadlock signal unavailable.", flush=True)

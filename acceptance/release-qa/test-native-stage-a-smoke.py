@@ -1,6 +1,9 @@
 """Offline tests for the native smoke fixture's Gender setup."""
 
+import contextlib
 import importlib.util
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -29,6 +32,30 @@ class SyntheticGenderTests(unittest.TestCase):
         self.assertEqual(self.smoke.select_synthetic_gender(), "Native Gender Name")
         self.frappe.get_doc.assert_called_once_with({"doctype": "Gender", "gender": "ASIA CI Synthetic"})
         self.frappe.get_doc.return_value.insert.assert_called_once_with()
+
+
+    def test_registration_emits_only_aggregate_counts_after_commit(self):
+        self.frappe.get_all.return_value = ["Existing Gender"]
+        self.frappe.db.count.side_effect = [10, 3, 2, 1, 11, 3, 2, 1]
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            self.assertEqual(self.smoke.register_synthetic_patient("private marker"), "Existing Gender")
+        self.frappe.db.commit.assert_called_once_with()
+        self.assertNotIn("private marker", log.getvalue())
+        self.assertEqual(json.loads(log.getvalue().split(": ", 1)[1]),
+                         {"patients": 1, "encounters": 0, "handoffs": 0, "invoices": 0})
+
+    def test_registration_rejects_each_downstream_write_before_commit(self):
+        for table in range(1, 4):
+            with self.subTest(table=table), contextlib.redirect_stdout(io.StringIO()) as log:
+                after = [11, 3, 2, 1]
+                after[table] += 1
+                self.frappe.get_all.return_value = ["Existing Gender"]
+                self.frappe.db.count.side_effect = [10, 3, 2, 1] + after
+                with self.assertRaises(AssertionError):
+                    self.smoke.register_synthetic_patient("private marker")
+                self.frappe.db.commit.assert_not_called()
+                self.assertEqual(log.getvalue(), "")
 
 
 if __name__ == "__main__":
