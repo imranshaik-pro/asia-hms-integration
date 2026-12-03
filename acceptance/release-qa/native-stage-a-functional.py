@@ -15,6 +15,7 @@ import frappe
 from erpnext.setup.setup_wizard.setup_wizard import setup_complete
 from frappe.app import application
 from frappe.model.base_document import get_controller
+from frappe.permissions import add_permission
 from frappe.utils import add_days, nowdate
 from werkzeug.test import Client
 
@@ -46,15 +47,15 @@ def insert(doctype, **fields):
     return frappe.get_doc({"doctype": doctype, **fields}).insert()
 
 
-def actor(label, role=None):
+def actor(label, *roles):
     email = f"asia-native-{label}@example.invalid"
     key, secret = secrets.token_hex(12), secrets.token_hex(16)
     user = frappe.get_doc({
         "doctype": "User", "email": email, "first_name": f"ASIA CI {label}",
-        "user_type": "System User" if role else "Website User",
+        "user_type": "System User" if roles else "Website User",
         "send_welcome_email": 0, "api_key": key, "api_secret": secret,
     })
-    if role:
+    for role in roles:
         user.append("roles", {"role": role})
     user.insert()
     return email, f"token {key}:{secret}"
@@ -137,7 +138,15 @@ def seed_fixtures(site):
             assert handoff.status == "Pending" and len(handoff.items) == 1
             assert handoff.items[0].source_row == encounter.drug_prescription[0].name
             handoffs[label] = (name, handoff.items[0].name)
-        pharmacist, pharmacist_auth = actor("pharmacist", "ASIA Pharmacist")
+        # ERPNext checks Item read access inside Sales Invoice validation.
+        item_reader = insert("Role", role_name="ASIA CI Item Reader").name
+        add_permission("Item", item_reader, ptype="read")
+        pharmacist, pharmacist_auth = actor("pharmacist", "ASIA Pharmacist", item_reader)
+        insert("User Permission", user=pharmacist, allow="Item", for_value=item.name,
+               apply_to_all_doctypes=1)
+        assert frappe.has_permission("Item", "read", doc=item, user=pharmacist)
+        for permission in ("create", "submit"):
+            assert not frappe.has_permission(INVOICE, permission, user=pharmacist)
         _, outsider_auth = actor("outsider")
         frappe.db.commit()
         return frappe._dict(
