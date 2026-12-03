@@ -6,11 +6,13 @@ import secrets
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import date
 from decimal import Decimal
 from threading import Barrier
 from unittest.mock import patch
 
 import frappe
+from erpnext.setup.setup_wizard.setup_wizard import setup_complete
 from frappe.app import application
 from frappe.model.base_document import get_controller
 from frappe.utils import add_days, nowdate
@@ -60,26 +62,31 @@ def actor(label, role=None):
 
 def seed_fixtures(site):
     with site_connection(site):
-        # Company creates a Goods In Transit warehouse that links to this setup fixture.
-        if not frappe.db.exists("Warehouse Type", "Transit"):
-            insert("Warehouse Type", name="Transit")
-        clinic, pharmacy = (
-            insert("Company", company_name=f"ASIA CI {label}", abbr=abbr,
-                   default_currency="INR", country="India", chart_of_accounts="Standard",
-                   create_chart_of_accounts_based_on="Standard Template")
-            for label, abbr in (("Clinic", "ACL"), ("Pharmacy", "APH"))
-        )
-        warehouse = frappe.db.get_value("Warehouse", {"company": pharmacy.name, "is_group": 0}, "name")
-        assert warehouse, "The synthetic pharmacy needs an ERPNext leaf warehouse."
-        frappe.db.set_single_value("Global Defaults", "default_company", pharmacy.name)
-        frappe.db.set_single_value("Global Defaults", "default_currency", "INR")
+        # A fresh bench site has not run ERPNext's setup wizard. Use its
+        # non-interactive setup to install linked masters, a fiscal year and
+        # billing defaults in the same order as a configured site.
+        year = date.fromisoformat(nowdate()).year
+        setup_complete(frappe._dict(
+            company_name="ASIA CI Pharmacy", company_abbr="APH",
+            country="India", currency="INR", chart_of_accounts="Standard",
+            fy_start_date=date(year, 1, 1).isoformat(),
+            fy_end_date=date(year, 12, 31).isoformat(),
+        ))
+        pharmacy = frappe.get_doc("Company", "ASIA CI Pharmacy")
+        clinic = insert("Company", company_name="ASIA CI Clinic", abbr="ACL",
+                        default_currency="INR", country="India", chart_of_accounts="Standard",
+                        create_chart_of_accounts_based_on="Standard Template")
+        warehouse = frappe.db.get_value("Warehouse", {
+            "company": pharmacy.name, "is_group": 0, "warehouse_name": frappe._("Stores"),
+        }, "name")
+        assert warehouse, "The synthetic pharmacy needs the ERPNext Stores warehouse."
         frappe.db.set_single_value("ASIA Integration Settings", {
             "enabled": 1, "enable_rx_handoff": 1, "sharing_policy_approved": 1,
             "clinic_company": clinic.name, "pharmacy_company": pharmacy.name,
             "pharmacy_warehouse": warehouse,
         })
         price_list = frappe.get_doc("Price List", "Standard Selling")
-        price_list.update({"currency": "INR", "selling": 1, "enabled": 1}).save()
+        assert price_list.enabled and price_list.selling and price_list.currency == "INR"
         item = insert("Item", item_code="ASIA-CI-MED", item_name="ASIA CI Medicine",
                       item_group=frappe.db.get_value("Item Group", {"is_group": 0}, "name"),
                       stock_uom="Nos", is_stock_item=1, has_batch_no=1, has_expiry_date=1)
