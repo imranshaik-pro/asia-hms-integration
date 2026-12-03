@@ -291,6 +291,13 @@ def run(site, deadlock_signal):
         )
         assert invoice_draft.STAGE_A_WARNING in invoice.remarks
         invoice_draft.assert_draft_safety(invoice)
+        assert frappe.db.count("Sales Invoice Item", {"parent": name, "parenttype": INVOICE}) == 1
+        assert frappe.db.count("Comment", {
+            "reference_doctype": HANDOFF,
+            "reference_name": handoff.name,
+            "comment_type": "Info",
+            "content": ["like", f"%Demo draft Sales Invoice {name} prepared for tax review only.%"],
+        }) == 1
         assert len(invoice.items) == 1
         row = invoice.items[0]
         assert (row.item_code, row.batch_no, row.warehouse) == (
@@ -405,6 +412,10 @@ def run(site, deadlock_signal):
         print("PASS linked-draft request rollback left no invoice, item, origin, backlink or audit orphan.", flush=True)
         print("PASS ledger counts and observed aggregate stock stayed unchanged through rollback.", flush=True)
 
+        ownership_tables = (INVOICE, "Sales Invoice Item", ORIGIN)
+        with site_connection(site):
+            before_contention = {table: frappe.db.count(table) for table in ownership_tables}
+
         barrier = Barrier(2, timeout=15)
 
         def compete():
@@ -443,8 +454,21 @@ def run(site, deadlock_signal):
                     print("Stage A deadlock signal unavailable.", flush=True)
             return diagnose_authorized_draft(exc)
 
+        native_conflicts = []
+        lock_prescription = invoice_draft.lock_prescription
+
+        def observe_draft_lock(handoff_name, settings):
+            try:
+                return lock_prescription(handoff_name, settings)
+            except frappe.QueryDeadlockError as exc:
+                code = maria_conflict_code(exc)
+                if code == 1020:
+                    native_conflicts.append(getattr(request_session, "id", None))
+                raise
+
         with (patch.object(frappe.app, "handle_exception", diagnose_contention),
-              patch.object(frappe.handler, "execute_cmd", observe_request_session)):
+              patch.object(frappe.handler, "execute_cmd", observe_request_session),
+              patch.object(invoice_draft, "lock_prescription", observe_draft_lock)):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 workers = [pool.submit(compete) for _ in range(2)]
                 results = [worker.result(timeout=90) for worker in workers]
@@ -457,7 +481,16 @@ def run(site, deadlock_signal):
         assert sorted(attempt["already_created"] for attempt in attempts) == [False, True]
         with site_connection(site):
             assert_owned_draft("concurrent", attempts[0]["name"])
+            after_contention = {table: frappe.db.count(table) for table in ownership_tables}
+            assert after_contention == {table: count + 1 for table, count in before_contention.items()}
         print("PASS concurrent native requests resolved to one draft and one origin.", flush=True)
+        print("Stage A native concurrency evidence: " + json.dumps({
+            "http_statuses": [status for status, _ in results],
+            "owned_invoices": 1,
+            "owned_origins": 1,
+            "draft_audit_comments": 1,
+            "snapshot_conflict_sessions": native_conflicts,
+        }, sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":
