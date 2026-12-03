@@ -23,17 +23,20 @@ VICTIM = re.compile(r"\*{3} WE ROLL BACK TRANSACTION \((\d+)\)")
 
 
 def correlated_deadlock(text, sessions):
+    if not text.strip():
+        return "empty_monitor", None
     sections = re.split(r"(?m)^-{5,}\s*\n([^\n]+)\n-{5,}\s*$", text)
     try:
         section = sections[sections.index("LATEST DETECTED DEADLOCK") + 1]
     except ValueError:
-        return None
+        return "missing_deadlock_section", None
 
     transactions = {}
     slot = None
     relationship = None
     victim = None
     for line in section.splitlines():
+        line = line.strip()
         if match := TRANSACTION.fullmatch(line):
             slot = int(match[1])
             transactions[slot] = {"slot": slot, "locks": []}
@@ -69,20 +72,23 @@ def correlated_deadlock(text, sessions):
             if lock not in transactions[slot]["locks"]:
                 transactions[slot]["locks"].append(lock)
 
-    if victim not in transactions or len(transactions) < 2:
-        return None
-    if not sessions.intersection(tx.get("session") for tx in transactions.values()):
-        return None
+    if len(transactions) < 2:
+        return "incomplete_cycle", None
+    report_sessions = {tx["session"] for tx in transactions.values() if "session" in tx}
+    if not report_sessions:
+        return "missing_report_session_ids", None
+    if not sessions.intersection(report_sessions):
+        return "unrelated_request_sessions", None
     cycle = list(transactions.values())
     for current, blocker in zip(cycle, cycle[1:] + cycle[:1]):
         current["waits_for_slot"] = blocker["slot"]
-    return {"victim_slot": victim, "transactions": cycle}
+    status = "correlated" if victim in transactions else "correlated_victim_slot_unavailable"
+    return status, {"victim_slot": victim if victim in transactions else None, "transactions": cycle}
 
 
 if __name__ == "__main__":
     sessions = {int(value) for value in Path(sys.argv[1]).read_text(encoding="ascii").split()}
-    evidence = correlated_deadlock(sys.stdin.read(), sessions)
-    if evidence is None:
-        print("Stage A InnoDB evidence unavailable or unrelated to observed request sessions.")
-    else:
+    status, evidence = correlated_deadlock(sys.stdin.read(), sessions)
+    print("Stage A InnoDB collection status: " + status)
+    if evidence is not None:
         print("Stage A InnoDB lock evidence: " + json.dumps(evidence, sort_keys=True))
