@@ -184,14 +184,14 @@ def request(site, method, auth, **payload):
     return response.status_code, response.get_json(silent=True) or {}
 
 
-def report_permission_trace(exc):
-    if isinstance(exc, frappe.PermissionError):
+def report_draft_error_trace(exc):
+    if isinstance(exc, (frappe.PermissionError, frappe.QueryDeadlockError)):
         frames = []
         for frame, lineno in walk_tb(exc.__traceback__):
             module = frame.f_globals.get("__name__", "")
             if module.startswith(("asia_hms_integration.", "erpnext.", "frappe.")):
                 frames.append(f"{module}.{frame.f_code.co_name}:{lineno}")
-        print("Authorized draft permission path: " + " -> ".join(frames[-12:]), flush=True)
+        print(f"Authorized draft {type(exc).__name__} path: " + " -> ".join(frames[-20:]), flush=True)
 
 
 def required_message(result, label):
@@ -285,7 +285,7 @@ def run(site):
         handle_exception = frappe.app.handle_exception
 
         def diagnose_authorized_draft(exc):
-            report_permission_trace(exc)
+            report_draft_error_trace(exc)
             return handle_exception(exc)
 
         with patch.object(frappe.app, "handle_exception", diagnose_authorized_draft):
@@ -318,21 +318,6 @@ def run(site):
         print("PASS linked draft submission hook and stock-edit guard.", flush=True)
         print("PASS one tax-pending stock-neutral draft with stable native invoice and origin ownership.", flush=True)
 
-        barrier = Barrier(2, timeout=15)
-
-        def compete():
-            barrier.wait()
-            return required_message(draft("concurrent"), "Concurrent draft request")
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            workers = [pool.submit(compete) for _ in range(2)]
-            attempts = [worker.result(timeout=90) for worker in workers]
-        assert len({attempt["name"] for attempt in attempts}) == 1
-        assert sorted(attempt["already_created"] for attempt in attempts) == [False, True]
-        with site_connection(site):
-            assert_owned_draft("concurrent", attempts[0]["name"])
-        print("PASS concurrent native requests resolved to one draft and one origin.", flush=True)
-
         observed = []
         add_comment = handoff_controller.add_comment
 
@@ -357,7 +342,28 @@ def run(site):
             })
             assert inventory() == baseline
         print("PASS linked-draft request rollback left no invoice, item, origin, backlink or audit orphan.", flush=True)
-        print("PASS ledger counts and observed aggregate stock stayed unchanged.", flush=True)
+        print("PASS ledger counts and observed aggregate stock stayed unchanged through rollback.", flush=True)
+
+        barrier = Barrier(2, timeout=15)
+
+        def compete():
+            barrier.wait()
+            return draft("concurrent")
+
+        with patch.object(frappe.app, "handle_exception", diagnose_authorized_draft):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                workers = [pool.submit(compete) for _ in range(2)]
+                results = [worker.result(timeout=90) for worker in workers]
+
+        with site_connection(site):
+            assert inventory() == baseline
+        print("PASS ledger counts and observed aggregate stock stayed unchanged under contention.", flush=True)
+        attempts = [required_message(result, "Concurrent draft request") for result in results]
+        assert len({attempt["name"] for attempt in attempts}) == 1
+        assert sorted(attempt["already_created"] for attempt in attempts) == [False, True]
+        with site_connection(site):
+            assert_owned_draft("concurrent", attempts[0]["name"])
+        print("PASS concurrent native requests resolved to one draft and one origin.", flush=True)
 
 
 if __name__ == "__main__":
