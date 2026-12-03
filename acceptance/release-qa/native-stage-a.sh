@@ -106,4 +106,21 @@ PY
 done
 
 bench_python="$PWD/env/bin/python"
-(cd sites && "$bench_python" -B "$source_tree/acceptance/release-qa/native-stage-a-functional.py" "$source_site")
+deadlock_sessions="$scratch/deadlock-sessions"
+if (cd sites && "$bench_python" -B "$source_tree/acceptance/release-qa/native-stage-a-functional.py" \
+    "$source_site" "$deadlock_sessions"); then
+  exit 0
+else
+  functional_status=$?
+fi
+
+if [[ -s "$deadlock_sessions" ]]; then
+  # Use the existing disposable database principal on a separate connection.
+  # Raw monitor text goes only through the pipe and is never printed or saved.
+  if ! MYSQL_PWD="$db_password" timeout 10 mariadb --protocol=TCP -h 127.0.0.1 -P "$db_port" -u root \
+      --batch --raw --skip-column-names -e 'SHOW ENGINE INNODB STATUS' 2>/dev/null |
+      "$bench_python" -I -B -S "$source_tree/acceptance/release-qa/native-stage-a-deadlock.py" "$deadlock_sessions"; then
+    printf '%s\n' 'Stage A InnoDB evidence unavailable.'
+  fi
+fi
+exit "$functional_status"
