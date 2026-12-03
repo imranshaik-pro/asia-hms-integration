@@ -60,6 +60,9 @@ def actor(label, role=None):
 
 def seed_fixtures(site):
     with site_connection(site):
+        # Company creates a Goods In Transit warehouse that links to this setup fixture.
+        if not frappe.db.exists("Warehouse Type", "Transit"):
+            insert("Warehouse Type", name="Transit")
         clinic, pharmacy = (
             insert("Company", company_name=f"ASIA CI {label}", abbr=abbr,
                    default_currency="INR", country="India", chart_of_accounts="Standard",
