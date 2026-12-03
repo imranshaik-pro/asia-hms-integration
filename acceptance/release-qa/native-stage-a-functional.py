@@ -335,10 +335,20 @@ def run(site, deadlock_signal):
             print("Unexpected native batch failure path: " + " -> ".join(frames[-20:]), flush=True)
         return handle_batch_exception(exc)
 
+    stock_edges = run_path(str(
+        Path(__file__).resolve().parents[1] / "pharmacy-inventory" / "native_stage_a_stock_edges.py"
+    ))
+
     def require_review_denial(scenario, batch, expiry, reason):
+        with site_connection(site):
+            before = stock_edges["review_snapshot"](name)
         with patch.object(frappe.app, "handle_exception", diagnose_batch_denial):
             result = review_batch(name, row, batch, expiry)
         native_stock.assert_validation_denial(result, reason, scenario)
+        with site_connection(site):
+            assert stock_edges["review_snapshot"](name) == before
+        print(f"PASS native batch denial {scenario}: HTTP 417 ValidationError; matched reason; unchanged handoff and audit.",
+              flush=True)
 
     for scenario, batch, expiry, reason in (
         ("expiry", stock_cases.expired, stock_cases.expired_date, "expires today or has already expired"),
@@ -547,6 +557,14 @@ def run(site, deadlock_signal):
         "snapshot_conflict_sessions": native_conflicts,
     }, sort_keys=True), flush=True)
 
+
+    # Run independent stock scenarios after preserving the primary workflow evidence.
+    stock_edges["run_review_edges"](
+        site, fixtures, site_connection, insert, request, rpc_request, required_message,
+        native_stock.assert_validation_denial, QUANTITY, inventory,
+    )
+    stock_edges["run_invoice_guards"](site, created["name"], site_connection, actor, inventory)
+    stock_edges["run_uom_receipt"](site, fixtures, site_connection, insert)
 
     # Run independent clinical scenarios after preserving stock and billing evidence.
     opd = run_path(str(Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_cancel.py"))

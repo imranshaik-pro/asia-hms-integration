@@ -1,8 +1,12 @@
 """Exercise native encounter cancellation and pharmacist scope on Stage A."""
 
 import json
+from pathlib import Path
+from runpy import run_path
+from unittest.mock import patch
 
 import frappe
+from frappe.model import delete_doc
 
 
 HANDOFF = "ASIA Rx Handoff"
@@ -74,11 +78,31 @@ def run(site, fixtures, site_connection, request, rpc_request, required_message,
             assert encounter.name not in seen
             seen.add(encounter.name)
             before_links = _links(encounter, handoff)
-        result = rpc_request(
-            site, "frappe.client.cancel", fixtures.opd_physician_auth,
-            doctype=ENCOUNTER, name=before_links["encounter"],
-        )
-        assert required_message(result, "OPD-04 physician cancellation")["docstatus"] == 2
+            before_state = (encounter.as_dict(), handoff.as_dict())
+        blockers = []
+        raise_link_error = delete_doc.raise_link_exists_exception
+
+        def observe_link_error(doc, reference_doctype, reference_docname, row=""):
+            if doc.doctype == ENCOUNTER and doc.name == before_links["encounter"]:
+                known = {"Medication Request", "Service Request", "ASIA Rx Handoff", "Patient Appointment"}
+                blockers.append(reference_doctype if reference_doctype in known else "other")
+            return raise_link_error(doc, reference_doctype, reference_docname, row)
+
+        with patch.object(delete_doc, "raise_link_exists_exception", observe_link_error):
+            result = rpc_request(
+                site, "frappe.client.cancel", fixtures.opd_physician_auth,
+                doctype=ENCOUNTER, name=before_links["encounter"],
+            )
+        if result[0] == 417 and result[1].get("exc_type") == "LinkExistsError":
+            with site_connection(site):
+                retained = frappe.get_doc(ENCOUNTER, before_links["encounter"])
+                retained_handoff = frappe.get_doc(HANDOFF, handoff_name)
+                assert (retained.as_dict(), retained_handoff.as_dict()) == before_state
+                assert _links(retained, retained_handoff) == before_links
+            print("Stage A OPD-04 link blocker: " + json.dumps({
+                "scenario": label, "linked_doctypes": sorted(set(blockers)), "rolled_back": True,
+            }, sort_keys=True), flush=True)
+        assert required_message(result, f"OPD-04 physician cancellation ({label})")["docstatus"] == 2
         with site_connection(site):
             encounter = frappe.get_doc(ENCOUNTER, before_links["encounter"])
             handoff = frappe.get_doc(HANDOFF, handoff_name)
@@ -174,5 +198,7 @@ def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc
             source.appointment_type, prescription.copy(),
         )
         frappe.db.commit()
-    run(site, fixtures, site_connection, request, rpc_request, required_message, quantity)
     run_scope(site, fixtures, site_connection, rpc_request, required_message)
+    exclusions = run_path(str(Path(__file__).with_name("native_stage_a_opd_exclusions.py")))
+    exclusions["run"](site, fixtures, site_connection, insert, rpc_request, required_message)
+    run(site, fixtures, site_connection, request, rpc_request, required_message, quantity)
