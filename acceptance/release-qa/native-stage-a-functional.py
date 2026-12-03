@@ -17,7 +17,7 @@ import frappe.app
 from erpnext.setup.setup_wizard.setup_wizard import setup_complete
 from frappe.app import application
 from frappe.model.base_document import get_controller
-from frappe.permissions import add_permission
+from frappe.permissions import add_permission, update_permission_property
 from frappe.utils import add_days, nowdate
 from werkzeug.test import Client
 
@@ -141,15 +141,27 @@ def seed_fixtures(site):
             assert handoff.items[0].source_row == encounter.drug_prescription[0].name
             handoffs[label] = (name, handoff.items[0].name)
         # ERPNext checks Item read access inside Sales Invoice validation.
-        item_reader = insert("Role", role_name="ASIA CI Item Reader").name
-        add_permission("Item", item_reader, ptype="read")
-        pharmacist, pharmacist_auth = actor("pharmacist", "ASIA Pharmacist", item_reader)
+        draft_lookup_role = insert("Role", role_name="ASIA CI Draft Lookup").name
+        add_permission("Item", draft_lookup_role, ptype="read")
+        add_permission("Account", draft_lookup_role, ptype="select")
+        update_permission_property("Account", draft_lookup_role, 0, "read", value=0)
+        pharmacist, pharmacist_auth = actor("pharmacist", "ASIA Pharmacist", draft_lookup_role)
         insert("User Permission", user=pharmacist, allow="Item", for_value=item.name,
                apply_to_all_doctypes=0, applicable_for="Item")
         assert frappe.has_permission("Item", "read", doc=item, user=pharmacist)
         unrelated_item = insert("Item", item_code="ASIA-CI-UNRELATED", item_group=item.item_group,
                                 stock_uom=item.stock_uom)
         assert not frappe.has_permission("Item", "read", doc=unrelated_item, user=pharmacist)
+        # ERPNext checks the party receivable account even for a server-built draft.
+        receivable = pharmacy.default_receivable_account
+        clinic_receivable = clinic.reload().default_receivable_account
+        assert receivable and clinic_receivable and receivable != clinic_receivable
+        insert("User Permission", user=pharmacist, allow="Account", for_value=receivable,
+               apply_to_all_doctypes=0, applicable_for="Account")
+        assert frappe.has_permission("Account", "select", doc=receivable, user=pharmacist)
+        assert not frappe.has_permission("Account", "select", doc=clinic_receivable, user=pharmacist)
+        for permission in ("read", "create", "write"):
+            assert not frappe.has_permission("Account", permission, user=pharmacist)
         for permission in ("create", "write", "submit"):
             assert not frappe.has_permission(INVOICE, permission, user=pharmacist)
         _, outsider_auth = actor("outsider")
