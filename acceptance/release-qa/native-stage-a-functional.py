@@ -87,6 +87,10 @@ def seed_fixtures(site):
         })
         price_list = frappe.get_doc("Price List", "Standard Selling")
         assert price_list.enabled and price_list.selling and price_list.currency == "INR"
+        stock_settings = frappe.get_single("Stock Settings")
+        if not stock_settings.enable_serial_and_batch_no_for_item:
+            stock_settings.enable_serial_and_batch_no_for_item = 1
+            stock_settings.save()
         item = insert("Item", item_code="ASIA-CI-MED", item_name="ASIA CI Medicine",
                       item_group=frappe.db.get_value("Item Group", {"is_group": 0}, "name"),
                       stock_uom="Nos", is_stock_item=1, has_batch_no=1, has_expiry_date=1)
