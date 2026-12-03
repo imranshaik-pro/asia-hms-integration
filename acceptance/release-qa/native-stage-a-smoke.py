@@ -1,5 +1,6 @@
 """Native Stage A boundary and synthetic recovery smoke for the hosted job."""
 
+import json
 import os
 import re
 import sys
@@ -41,9 +42,22 @@ def run(site):
             gender = frappe.db.get_value("Patient", {"first_name": marker}, "sex")
             assert gender and frappe.db.exists("Gender", gender)
         else:
+            registration_tables = {
+                "patients": "Patient", "encounters": "Patient Encounter",
+                "handoffs": "ASIA Rx Handoff", "invoices": "Sales Invoice",
+            }
+            before_registration = {
+                key: frappe.db.count(doctype) for key, doctype in registration_tables.items()
+            }
             gender = select_synthetic_gender()
             frappe.get_doc({"doctype": "Patient", "first_name": marker, "sex": gender}).insert()
+            registration_delta = {
+                key: frappe.db.count(doctype) - before_registration[key]
+                for key, doctype in registration_tables.items()
+            }
+            assert registration_delta == {"patients": 1, "encounters": 0, "handoffs": 0, "invoices": 0}
             frappe.db.commit()
+            print("Stage A native case REG-01: " + json.dumps(registration_delta, sort_keys=True), flush=True)
 
         tables = (
             "Sales Invoice", "GL Entry", "Stock Ledger Entry", "Payment Ledger Entry",
