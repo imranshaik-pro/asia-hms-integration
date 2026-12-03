@@ -34,7 +34,7 @@ def review_batch_data(handoff_name, reviews, review_note, demo_acknowledged=0):
     if len(note) < 3 or len(note) > 500:
         frappe.throw(_("Enter a batch review note between 3 and 500 characters."))
 
-    _, handoff = lock_prescription(handoff_name, settings)
+    _encounter, handoff = lock_prescription(handoff_name, settings)
     if handoff.status != "Quantity Reviewed":
         frappe.throw(_("Batch data can be reviewed only after quantity review."))
 

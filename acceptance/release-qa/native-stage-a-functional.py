@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from runpy import run_path
 from threading import Barrier, local
 from traceback import walk_tb
 from unittest.mock import patch
@@ -545,6 +546,13 @@ def run(site, deadlock_signal):
         "draft_audit_comments": 1,
         "snapshot_conflict_sessions": native_conflicts,
     }, sort_keys=True), flush=True)
+
+
+    # Run independent clinical scenarios after preserving stock and billing evidence.
+    opd = run_path(str(Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_cancel.py"))
+    opd["run_after_stock"](
+        site, fixtures, site_connection, insert, actor, request, rpc_request, required_message, QUANTITY,
+    )
 
 
 if __name__ == "__main__":
