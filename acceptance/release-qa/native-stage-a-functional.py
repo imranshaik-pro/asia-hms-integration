@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, local
 from traceback import walk_tb
 from unittest.mock import patch
 
@@ -204,7 +204,7 @@ def required_message(result, label):
     return payload["message"]
 
 
-def run(site, deadlock_sessions):
+def run(site, deadlock_signal):
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     if (os.environ.get("GITHUB_ACTIONS") != "true"
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -352,7 +352,7 @@ def run(site, deadlock_sessions):
             barrier.wait()
             return draft("concurrent")
 
-        sessions = []
+        request_session = local()
         execute_cmd = frappe.handler.execute_cmd
 
         def observe_request_session(cmd):
@@ -361,18 +361,26 @@ def run(site, deadlock_sessions):
                 "SELECT @@SESSION.transaction_isolation, CONNECTION_ID()"
             )[0]
             if isolation in {"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"}:
-                sessions.append(int(connection_id))
+                request_session.id = int(connection_id)
                 print(f"Stage A request session {int(connection_id)} isolation={isolation}", flush=True)
             return execute_cmd(cmd)
 
-        with (patch.object(frappe.app, "handle_exception", diagnose_authorized_draft),
+        def diagnose_contention(exc):
+            if isinstance(exc, frappe.QueryDeadlockError) and hasattr(request_session, "id"):
+                # Publish just the victim connection ID, before normal error handling.
+                try:
+                    pending = deadlock_signal.with_suffix(f".{request_session.id}.tmp")
+                    pending.write_text(str(request_session.id), encoding="ascii")
+                    pending.replace(deadlock_signal)
+                except OSError:
+                    print("Stage A deadlock signal unavailable.", flush=True)
+            return diagnose_authorized_draft(exc)
+
+        with (patch.object(frappe.app, "handle_exception", diagnose_contention),
               patch.object(frappe.handler, "execute_cmd", observe_request_session)):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 workers = [pool.submit(compete) for _ in range(2)]
                 results = [worker.result(timeout=90) for worker in workers]
-
-        if any(payload.get("exc_type") == "QueryDeadlockError" for _, payload in results):
-            deadlock_sessions.write_text(" ".join(map(str, sessions)), encoding="ascii")
 
         with site_connection(site):
             assert inventory() == baseline

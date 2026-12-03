@@ -106,21 +106,30 @@ PY
 done
 
 bench_python="$PWD/env/bin/python"
-deadlock_sessions="$scratch/deadlock-sessions"
-if (cd sites && "$bench_python" -B "$source_tree/acceptance/release-qa/native-stage-a-functional.py" \
-    "$source_site" "$deadlock_sessions"); then
-  exit 0
-else
-  functional_status=$?
-fi
+deadlock_signal="$scratch/deadlock-victim"
+functional_done="$scratch/functional-done"
 
-if [[ -s "$deadlock_sessions" ]]; then
-  # Use the existing disposable database principal on a separate connection.
+observe_deadlock() {
+  until [[ -s "$deadlock_signal" || -e "$functional_done" ]]; do
+    sleep 0.05
+  done
+  [[ -s "$deadlock_signal" ]] || return 0
+  # Use the existing disposable principal on a separate loopback connection.
   # Raw monitor text goes only through the pipe and is never printed or saved.
   if ! MYSQL_PWD="$db_password" timeout 10 mariadb --protocol=TCP -h 127.0.0.1 -P "$db_port" -u root \
       --batch --raw --skip-column-names -e 'SHOW ENGINE INNODB STATUS' 2>/dev/null |
-      "$bench_python" -I -B -S "$source_tree/acceptance/release-qa/native-stage-a-deadlock.py" "$deadlock_sessions"; then
-    printf '%s\n' 'Stage A InnoDB evidence unavailable.'
+      "$bench_python" -I -B -S "$source_tree/acceptance/release-qa/native-stage-a-deadlock.py" "$deadlock_signal"; then
+    printf '%s\n' 'Stage A InnoDB monitor query or parser failed.'
   fi
+}
+observe_deadlock &
+observer_pid=$!
+
+functional_status=0
+(cd sites && "$bench_python" -B "$source_tree/acceptance/release-qa/native-stage-a-functional.py" \
+  "$source_site" "$deadlock_signal") || functional_status=$?
+if ! touch "$functional_done"; then
+  kill "$observer_pid" 2>/dev/null || true
 fi
+wait "$observer_pid" || printf '%s\n' 'Stage A InnoDB observer failed.'
 exit "$functional_status"
