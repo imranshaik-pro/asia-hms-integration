@@ -198,6 +198,16 @@ def rpc_request(site, method, auth, **payload):
     return response.status_code, response.get_json(silent=True) or {}
 
 
+def maria_conflict_code(exc):
+    # Frappe chains the native exception; only expose the reviewed numeric codes.
+    cause = exc.__cause__
+    if cause is not None and cause.args:
+        code = cause.args[0]
+        if type(code) is int and code in (1020, 1213):
+            return code
+    return None
+
+
 def report_draft_error_trace(exc):
     if isinstance(exc, (frappe.PermissionError, frappe.QueryDeadlockError)):
         frames = []
@@ -406,16 +416,23 @@ def run(site, deadlock_signal):
 
         def observe_request_session(cmd):
             # Read connection metadata after authentication and before application locking reads.
-            isolation, connection_id = frappe.db.sql(
-                "SELECT @@SESSION.transaction_isolation, CONNECTION_ID()"
+            isolation, snapshot_isolation, connection_id = frappe.db.sql(
+                "SELECT @@SESSION.transaction_isolation, @@SESSION.innodb_snapshot_isolation, CONNECTION_ID()"
             )[0]
             if isolation in {"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"}:
                 request_session.id = int(connection_id)
-                print(f"Stage A request session {int(connection_id)} isolation={isolation}", flush=True)
+                print(f"Stage A request session {int(connection_id)} isolation={isolation} "
+                      f"snapshot_isolation={int(snapshot_isolation)}", flush=True)
             return execute_cmd(cmd)
 
         def diagnose_contention(exc):
-            if isinstance(exc, frappe.QueryDeadlockError) and hasattr(request_session, "id"):
+            if isinstance(exc, frappe.QueryDeadlockError):
+                code = maria_conflict_code(exc)
+                detail = code if code is not None else "unavailable"
+                print(f"Stage A MariaDB conflict code={detail}", flush=True)
+            else:
+                code = None
+            if isinstance(exc, frappe.QueryDeadlockError) and code != 1020 and hasattr(request_session, "id"):
                 # Publish just the victim connection ID, before normal error handling.
                 try:
                     pending = deadlock_signal.with_suffix(f".{request_session.id}.tmp")
