@@ -24,7 +24,8 @@ from frappe.permissions import add_permission, update_permission_property
 from frappe.utils import add_days, nowdate
 from werkzeug.test import Client
 
-from asia_hms_integration import batch_review, invoice_draft
+import native_stage_a_stock as native_stock
+from asia_hms_integration import invoice_draft
 
 
 HANDOFF = "ASIA Rx Handoff"
@@ -105,12 +106,9 @@ def seed_fixtures(site):
                        manufacturing_date=nowdate(), expiry_date=expiry)
         insert("Item Price", item_code=item.name, price_list=price_list.name, uom="Nos",
                price_list_rate=RATE, valid_from=nowdate())
-        bin_filters = {"item_code": item.name, "warehouse": warehouse}
-        bin_name = frappe.db.get_value("Bin", bin_filters, "name")
-        if not bin_name:
-            bin_name = insert("Bin", **bin_filters).name
-        # Seed an observation on the disposable site without creating a stock voucher.
-        frappe.db.set_value("Bin", bin_name, {"actual_qty": AVAILABLE, "reserved_qty": 0})
+        stock_cases = native_stock.seed_native_stock(insert, pharmacy, clinic, warehouse, item, batch, AVAILABLE, expiry)
+        bin_name = frappe.db.get_value("Bin", {"item_code": item.name, "warehouse": warehouse}, "name")
+        assert bin_name, "The submitted material receipt must create the Bin."
 
         customer = insert("Customer", customer_name="ASIA CI Billing Patient", customer_type="Individual",
                           customer_group=frappe.db.get_value("Customer Group", {"is_group": 0}, "name"),
@@ -167,6 +165,8 @@ def seed_fixtures(site):
             assert not frappe.has_permission("Account", permission, user=pharmacist)
         for permission in ("create", "write", "submit"):
             assert not frappe.has_permission(INVOICE, permission, user=pharmacist)
+        native_stock.grant_batch_lookup(insert, draft_lookup_role, pharmacist,
+                                       (batch.name, stock_cases.small, stock_cases.wrong_warehouse, stock_cases.expired))
         _, outsider_auth = actor("outsider")
         scheduler, scheduler_auth = actor("scheduler", "Healthcare Administrator")
         assert frappe.has_permission("Patient Appointment", "create", user=scheduler)
@@ -180,7 +180,7 @@ def seed_fixtures(site):
             outsider_auth=outsider_auth, clinic=clinic.name, pharmacy=pharmacy.name,
             scheduler_auth=scheduler_auth, scheduler_draft=scheduler_draft.name,
             customer=customer.name, patient=patient.name, item=item.name, batch=batch.name,
-            warehouse=warehouse, expiry=expiry, bin_name=bin_name,
+            warehouse=warehouse, expiry=expiry, bin_name=bin_name, stock_cases=stock_cases,
         )
 
 
@@ -262,13 +262,17 @@ def run(site, deadlock_signal):
                        auth if auth is not None else fixtures.pharmacist_auth,
                        handoff_name=fixtures.handoffs[label][0], demo_acknowledged=1)
 
-    def stock_observation(*, batch_no, warehouse, item_code):
-        assert (batch_no, warehouse, item_code) == (fixtures.batch, fixtures.warehouse, fixtures.item)
-        return AVAILABLE
-
     def inventory():
         return ({table: frappe.db.count(table) for table in LEDGERS},
-                frappe.db.get_value("Bin", fixtures.bin_name, ["actual_qty", "reserved_qty"]))
+                frappe.db.get_value("Bin", fixtures.bin_name, ["actual_qty", "reserved_qty"]),
+                native_stock.available_qty(fixtures.batch, fixtures.warehouse, fixtures.item),
+                native_stock.ledger_rows(LEDGERS))
+
+    def review_batch(name, row, batch, expiry):
+        return request(site, "batch_review.review_batch_data", fixtures.pharmacist_auth,
+                       handoff_name=name,
+                       reviews=[{"row_name": row, "batch_no": batch, "observed_expiry": expiry}],
+                       review_note="CI batch observation", demo_acknowledged=1)
 
     def assert_unlinked(label):
         handoff = frappe.get_doc(HANDOFF, fixtures.handoffs[label][0])
@@ -306,191 +310,226 @@ def run(site, deadlock_signal):
         assert Decimal(str(row.qty)) == QUANTITY and Decimal(str(row.rate)) == RATE
 
     with site_connection(site):
-        baseline = inventory()
-        assert not any(baseline[0].values()), "Synthetic setup must not post ledger or bundle records."
+        stock_before_denials = inventory()
+        assert stock_before_denials[2] == AVAILABLE
         invoice_controller = get_controller(INVOICE)
         handoff_controller = get_controller(HANDOFF)
 
-    with (patch.object(batch_review, "get_batch_qty", stock_observation),
-          patch.object(invoice_draft, "get_batch_qty", stock_observation)):
-        for name, row in fixtures.handoffs.values():
-            quantity = request(site, "review.confirm_quantities", fixtures.pharmacist_auth, handoff_name=name,
-                               quantities=[{"row_name": row, "quantity": QUANTITY}], review_note="CI quantity")
-            assert required_message(quantity, "Quantity review")["status"] == "Quantity Reviewed"
-            batch = request(site, "batch_review.review_batch_data", fixtures.pharmacist_auth, handoff_name=name,
-                            reviews=[{"row_name": row, "batch_no": fixtures.batch, "observed_expiry": fixtures.expiry}],
-                            review_note="CI batch observation", demo_acknowledged=1)
-            assert required_message(batch, "Batch review")["status"] == "Batch Data Reviewed"
-        print("PASS native encounter handoff and pharmacist quantity/batch review with synthetic stock observation.",
-              flush=True)
+    for name, row in fixtures.handoffs.values():
+        quantity = request(site, "review.confirm_quantities", fixtures.pharmacist_auth, handoff_name=name,
+                           quantities=[{"row_name": row, "quantity": QUANTITY}], review_note="CI quantity")
+        assert required_message(quantity, "Quantity review")["status"] == "Quantity Reviewed"
 
+    stock_cases = fixtures.stock_cases
+    name, row = fixtures.handoffs["creation"]
+    for batch, expiry, reason in (
+        (stock_cases.expired, stock_cases.expired_date, "expires today or has already expired"),
+        (stock_cases.small, fixtures.expiry, "Insufficient batch stock"),
+        (stock_cases.wrong_warehouse, fixtures.expiry, "Insufficient batch stock"),
+    ):
+        native_stock.assert_validation_denial(review_batch(name, row, batch, expiry), reason)
         with site_connection(site):
-            frappe.db.set_value(HANDOFF, fixtures.handoffs["denial"][0], "pharmacy_company", fixtures.clinic)
-            frappe.db.commit()
-        for result in (draft("creation", fixtures.outsider_auth), draft("denial")):
-            assert result[0] == 403 and result[1].get("exc_type") == "PermissionError"
-        with site_connection(site):
+            assert frappe.db.get_value(HANDOFF, name, "status") == "Quantity Reviewed"
             assert_unlinked("creation")
-            assert_unlinked("denial")
-        print("PASS native role and cross-company permission denials without side effects.", flush=True)
+            assert inventory() == stock_before_denials
 
-        handle_exception = frappe.app.handle_exception
+    with site_connection(site):
+        reservation_order = native_stock.reserve_stock(insert, fixtures, AVAILABLE + 1, RATE).name
+        assert native_stock.available_qty(fixtures.batch, fixtures.warehouse, fixtures.item) == 0
+        assert native_stock.available_qty(
+            fixtures.batch, fixtures.warehouse, fixtures.item, ignore_reserved_stock=True,
+        ) == AVAILABLE
+        frappe.db.commit()
+        reserved = inventory()
+    native_stock.assert_validation_denial(
+        review_batch(name, row, fixtures.batch, fixtures.expiry), "Insufficient batch stock",
+    )
+    with site_connection(site):
+        assert inventory() == reserved
+        assert frappe.db.get_value(HANDOFF, name, "status") == "Quantity Reviewed"
+        assert_unlinked("creation")
+        frappe.get_doc("Sales Order", reservation_order).cancel()
+        frappe.db.commit()
+        baseline = inventory()
+        assert baseline[2] == AVAILABLE
 
-        def diagnose_authorized_draft(exc):
-            report_draft_error_trace(exc)
-            return handle_exception(exc)
+    for name, row in fixtures.handoffs.values():
+        result = review_batch(name, row, fixtures.batch, fixtures.expiry)
+        assert required_message(result, "Batch review")["status"] == "Batch Data Reviewed"
+    with site_connection(site):
+        assert inventory() == baseline
+    print("PASS native ERPNext stock receipt, batch availability, expiry, shortage, wrong warehouse and reservation checks.",
+          flush=True)
 
-        with patch.object(frappe.app, "handle_exception", diagnose_authorized_draft):
-            created = required_message(draft("creation"), "Authorized draft")
-        reused = required_message(draft("creation"), "Idempotent draft")
-        assert created["already_created"] is False and reused["already_created"] is True
-        assert created["name"] == reused["name"]
-        assert created["tax_review_pending"] and created["submission_blocked"]
-        with site_connection(site):
-            assert_owned_draft("creation", created["name"])
-            invoice = frappe.get_doc(INVOICE, created["name"])
-            for permission in ("write", "submit"):
-                assert not frappe.has_permission(INVOICE, permission, doc=invoice, user=fixtures.pharmacist)
-            try:
-                invoice.run_method("before_submit")
-            except frappe.PermissionError:
-                pass
-            else:
-                raise AssertionError("The linked draft submission hook did not deny the request.")
-            invoice.update_stock = 1
-            try:
-                invoice.save()
-            except frappe.PermissionError:
-                pass
-            else:
-                raise AssertionError("A linked draft allowed a stock-affecting edit.")
-            finally:
-                frappe.db.rollback()
-            assert_owned_draft("creation", created["name"])
-        print("PASS linked draft submission hook and stock-edit guard.", flush=True)
-        print("PASS one tax-pending stock-neutral draft with stable native invoice and origin ownership.", flush=True)
+    with site_connection(site):
+        frappe.db.set_value(HANDOFF, fixtures.handoffs["denial"][0], "pharmacy_company", fixtures.clinic)
+        frappe.db.commit()
+    for result in (draft("creation", fixtures.outsider_auth), draft("denial")):
+        assert result[0] == 403 and result[1].get("exc_type") == "PermissionError"
+    with site_connection(site):
+        assert_unlinked("creation")
+        assert_unlinked("denial")
+    print("PASS native role and cross-company permission denials without side effects.", flush=True)
 
-        observed = []
-        add_comment = handoff_controller.add_comment
+    handle_exception = frappe.app.handle_exception
 
-        def fail_after_link(handoff, *args, **kwargs):
-            result = add_comment(handoff, *args, **kwargs)
-            if handoff.name == fixtures.handoffs["rollback"][0] and handoff.draft_sales_invoice:
-                assert frappe.db.get_value(ORIGIN, handoff.name, "sales_invoice") == handoff.draft_sales_invoice
-                observed.append(handoff.draft_sales_invoice)
-                frappe.throw("ASIA CI injected failure after invoice, origin, backlink and audit writes")
-            return result
+    def diagnose_authorized_draft(exc):
+        report_draft_error_trace(exc)
+        return handle_exception(exc)
 
-        with patch.object(handoff_controller, "add_comment", fail_after_link):
-            status, _ = draft("rollback")
-        assert status >= 400 and len(observed) == 1
-        with site_connection(site):
-            assert_unlinked("rollback")
-            assert not frappe.db.exists(INVOICE, observed[0])
-            assert not frappe.db.exists("Sales Invoice Item", {"parent": observed[0]})
-            assert not frappe.db.exists("Comment", {
-                "reference_doctype": HANDOFF, "reference_name": fixtures.handoffs["rollback"][0],
-                "content": ["like", f"%{observed[0]}%"],
-            })
-            after_rollback = inventory()
-            assert after_rollback == baseline
-            invoice = frappe.get_doc(INVOICE, created["name"])
-            fa_03 = {
-                "sameDraftOnReplay": created["name"] == reused["name"],
-                "taxReviewPending": created["tax_review_pending"],
-                "docstatus": invoice.docstatus,
-                "updateStock": invoice.update_stock,
-                "submitDenied": True,  # The denial guard above must have passed.
-                "updateStockEditDenied": True,
-                "accountingDelta": sum(
-                    after_rollback[0][table] - baseline[0][table]
-                    for table in ("GL Entry", "Payment Ledger Entry")
-                ),
-                "stockDelta": after_rollback[0]["Stock Ledger Entry"] - baseline[0]["Stock Ledger Entry"],
-            }
-        print("Stage A native case FA-03: " + json.dumps(fa_03, sort_keys=True), flush=True)
-        print("PASS linked-draft request rollback left no invoice, item, origin, backlink or audit orphan.", flush=True)
-        print("PASS ledger counts and observed aggregate stock stayed unchanged through rollback.", flush=True)
+    with patch.object(frappe.app, "handle_exception", diagnose_authorized_draft):
+        created = required_message(draft("creation"), "Authorized draft")
+    reused = required_message(draft("creation"), "Idempotent draft")
+    with site_connection(site):
+        assert inventory() == baseline
+    assert created["already_created"] is False and reused["already_created"] is True
+    assert created["name"] == reused["name"]
+    assert created["tax_review_pending"] and created["submission_blocked"]
+    with site_connection(site):
+        assert_owned_draft("creation", created["name"])
+        invoice = frappe.get_doc(INVOICE, created["name"])
+        for permission in ("write", "submit"):
+            assert not frappe.has_permission(INVOICE, permission, doc=invoice, user=fixtures.pharmacist)
+        try:
+            invoice.run_method("before_submit")
+        except frappe.PermissionError:
+            pass
+        else:
+            raise AssertionError("The linked draft submission hook did not deny the request.")
+        invoice.update_stock = 1
+        try:
+            invoice.save()
+        except frappe.PermissionError:
+            pass
+        else:
+            raise AssertionError("A linked draft allowed a stock-affecting edit.")
+        finally:
+            frappe.db.rollback()
+        assert_owned_draft("creation", created["name"])
+    print("PASS linked draft submission hook and stock-edit guard.", flush=True)
+    print("PASS one tax-pending stock-neutral draft with stable native invoice and origin ownership.", flush=True)
 
-        ownership_tables = (INVOICE, "Sales Invoice Item", ORIGIN)
-        with site_connection(site):
-            before_contention = {table: frappe.db.count(table) for table in ownership_tables}
+    observed = []
+    add_comment = handoff_controller.add_comment
 
-        barrier = Barrier(2, timeout=15)
+    def fail_after_link(handoff, *args, **kwargs):
+        result = add_comment(handoff, *args, **kwargs)
+        if handoff.name == fixtures.handoffs["rollback"][0] and handoff.draft_sales_invoice:
+            assert frappe.db.get_value(ORIGIN, handoff.name, "sales_invoice") == handoff.draft_sales_invoice
+            observed.append(handoff.draft_sales_invoice)
+            frappe.throw("ASIA CI injected failure after invoice, origin, backlink and audit writes")
+        return result
 
-        def compete():
-            barrier.wait()
-            return draft("concurrent")
+    with patch.object(handoff_controller, "add_comment", fail_after_link):
+        status, _ = draft("rollback")
+    assert status >= 400 and len(observed) == 1
+    with site_connection(site):
+        assert_unlinked("rollback")
+        assert not frappe.db.exists(INVOICE, observed[0])
+        assert not frappe.db.exists("Sales Invoice Item", {"parent": observed[0]})
+        assert not frappe.db.exists("Comment", {
+            "reference_doctype": HANDOFF, "reference_name": fixtures.handoffs["rollback"][0],
+            "content": ["like", f"%{observed[0]}%"],
+        })
+        after_rollback = inventory()
+        assert after_rollback == baseline
+        invoice = frappe.get_doc(INVOICE, created["name"])
+        fa_03 = {
+            "sameDraftOnReplay": created["name"] == reused["name"],
+            "taxReviewPending": created["tax_review_pending"],
+            "docstatus": invoice.docstatus,
+            "updateStock": invoice.update_stock,
+            "submitDenied": True,  # The denial guard above must have passed.
+            "updateStockEditDenied": True,
+            "accountingDelta": sum(
+                after_rollback[0][table] - baseline[0][table]
+                for table in ("GL Entry", "Payment Ledger Entry")
+            ),
+            "stockDelta": after_rollback[0]["Stock Ledger Entry"] - baseline[0]["Stock Ledger Entry"],
+        }
+    print("Stage A native case FA-03: " + json.dumps(fa_03, sort_keys=True), flush=True)
+    print("PASS linked-draft request rollback left no invoice, item, origin, backlink or audit orphan.", flush=True)
+    print("PASS ledger counts and observed aggregate stock stayed unchanged through rollback.", flush=True)
 
-        request_session = local()
-        execute_cmd = frappe.handler.execute_cmd
+    ownership_tables = (INVOICE, "Sales Invoice Item", ORIGIN)
+    with site_connection(site):
+        before_contention = {table: frappe.db.count(table) for table in ownership_tables}
 
-        def observe_request_session(cmd):
-            # Read connection metadata after authentication and before application locking reads.
-            isolation, snapshot_isolation, connection_id = frappe.db.sql(
-                "SELECT @@SESSION.transaction_isolation, @@SESSION.innodb_snapshot_isolation, CONNECTION_ID()"
-            )[0]
-            if isolation in {"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"}:
-                request_session.id = int(connection_id)
-                print(f"Stage A request session {int(connection_id)} isolation={isolation} "
-                      f"snapshot_isolation={int(snapshot_isolation)}", flush=True)
-            return execute_cmd(cmd)
+    barrier = Barrier(2, timeout=15)
 
-        def diagnose_contention(exc):
-            if not isinstance(exc, frappe.QueryDeadlockError):
-                return diagnose_authorized_draft(exc)
+    def compete():
+        barrier.wait()
+        return draft("concurrent")
 
-            code = maria_conflict_code(exc)
-            session_id = getattr(request_session, "id", None)
-            detail = code if code is not None else "unavailable"
-            print(f"Stage A MariaDB conflict session={session_id} code={detail}", flush=True)
-            if code == 1213 and session_id is not None:
-                # Collect an InnoDB report only for the native deadlock code.
-                try:
-                    pending = deadlock_signal.with_suffix(f".{session_id}.tmp")
-                    pending.write_text(str(session_id), encoding="ascii")
-                    pending.replace(deadlock_signal)
-                except OSError:
-                    print("Stage A deadlock signal unavailable.", flush=True)
+    request_session = local()
+    execute_cmd = frappe.handler.execute_cmd
+
+    def observe_request_session(cmd):
+        # Read connection metadata after authentication and before application locking reads.
+        isolation, snapshot_isolation, connection_id = frappe.db.sql(
+            "SELECT @@SESSION.transaction_isolation, @@SESSION.innodb_snapshot_isolation, CONNECTION_ID()"
+        )[0]
+        if isolation in {"READ-UNCOMMITTED", "READ-COMMITTED", "REPEATABLE-READ", "SERIALIZABLE"}:
+            request_session.id = int(connection_id)
+            print(f"Stage A request session {int(connection_id)} isolation={isolation} "
+                  f"snapshot_isolation={int(snapshot_isolation)}", flush=True)
+        return execute_cmd(cmd)
+
+    def diagnose_contention(exc):
+        if not isinstance(exc, frappe.QueryDeadlockError):
             return diagnose_authorized_draft(exc)
 
-        native_conflicts = []
-        lock_prescription = invoice_draft.lock_prescription
-
-        def observe_draft_lock(handoff_name, settings):
+        code = maria_conflict_code(exc)
+        session_id = getattr(request_session, "id", None)
+        detail = code if code is not None else "unavailable"
+        print(f"Stage A MariaDB conflict session={session_id} code={detail}", flush=True)
+        if code == 1213 and session_id is not None:
+            # Collect an InnoDB report only for the native deadlock code.
             try:
-                return lock_prescription(handoff_name, settings)
-            except frappe.QueryDeadlockError as exc:
-                code = maria_conflict_code(exc)
-                if code == 1020:
-                    native_conflicts.append(getattr(request_session, "id", None))
-                raise
+                pending = deadlock_signal.with_suffix(f".{session_id}.tmp")
+                pending.write_text(str(session_id), encoding="ascii")
+                pending.replace(deadlock_signal)
+            except OSError:
+                print("Stage A deadlock signal unavailable.", flush=True)
+        return diagnose_authorized_draft(exc)
 
-        with (patch.object(frappe.app, "handle_exception", diagnose_contention),
-              patch.object(frappe.handler, "execute_cmd", observe_request_session),
-              patch.object(invoice_draft, "lock_prescription", observe_draft_lock)):
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                workers = [pool.submit(compete) for _ in range(2)]
-                results = [worker.result(timeout=90) for worker in workers]
+    native_conflicts = []
+    lock_prescription = invoice_draft.lock_prescription
 
-        with site_connection(site):
-            assert inventory() == baseline
-        print("PASS ledger counts and observed aggregate stock stayed unchanged under contention.", flush=True)
-        attempts = [required_message(result, "Concurrent draft request") for result in results]
-        assert len({attempt["name"] for attempt in attempts}) == 1
-        assert sorted(attempt["already_created"] for attempt in attempts) == [False, True]
-        with site_connection(site):
-            assert_owned_draft("concurrent", attempts[0]["name"])
-            after_contention = {table: frappe.db.count(table) for table in ownership_tables}
-            assert after_contention == {table: count + 1 for table, count in before_contention.items()}
-        print("PASS concurrent native requests resolved to one draft and one origin.", flush=True)
-        print("Stage A native concurrency evidence: " + json.dumps({
-            "http_statuses": [status for status, _ in results],
-            "owned_invoices": 1,
-            "owned_origins": 1,
-            "draft_audit_comments": 1,
-            "snapshot_conflict_sessions": native_conflicts,
-        }, sort_keys=True), flush=True)
+    def observe_draft_lock(handoff_name, settings):
+        try:
+            return lock_prescription(handoff_name, settings)
+        except frappe.QueryDeadlockError as exc:
+            code = maria_conflict_code(exc)
+            if code == 1020:
+                native_conflicts.append(getattr(request_session, "id", None))
+            raise
+
+    with (patch.object(frappe.app, "handle_exception", diagnose_contention),
+          patch.object(frappe.handler, "execute_cmd", observe_request_session),
+          patch.object(invoice_draft, "lock_prescription", observe_draft_lock)):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            workers = [pool.submit(compete) for _ in range(2)]
+            results = [worker.result(timeout=90) for worker in workers]
+
+    with site_connection(site):
+        assert inventory() == baseline
+    print("PASS ledger counts and observed aggregate stock stayed unchanged under contention.", flush=True)
+    attempts = [required_message(result, "Concurrent draft request") for result in results]
+    assert len({attempt["name"] for attempt in attempts}) == 1
+    assert sorted(attempt["already_created"] for attempt in attempts) == [False, True]
+    with site_connection(site):
+        assert_owned_draft("concurrent", attempts[0]["name"])
+        after_contention = {table: frappe.db.count(table) for table in ownership_tables}
+        assert after_contention == {table: count + 1 for table, count in before_contention.items()}
+    print("PASS concurrent native requests resolved to one draft and one origin.", flush=True)
+    print("Stage A native concurrency evidence: " + json.dumps({
+        "http_statuses": [status for status, _ in results],
+        "owned_invoices": 1,
+        "owned_origins": 1,
+        "draft_audit_comments": 1,
+        "snapshot_conflict_sessions": native_conflicts,
+    }, sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":
