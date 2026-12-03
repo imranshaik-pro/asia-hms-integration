@@ -1,5 +1,6 @@
 """Stage A functional acceptance on a job-owned synthetic Frappe site."""
 
+import json
 import os
 import re
 import secrets
@@ -167,18 +168,29 @@ def seed_fixtures(site):
         for permission in ("create", "write", "submit"):
             assert not frappe.has_permission(INVOICE, permission, user=pharmacist)
         _, outsider_auth = actor("outsider")
+        scheduler, scheduler_auth = actor("scheduler", "Healthcare Administrator")
+        assert frappe.has_permission("Patient Appointment", "create", user=scheduler)
+        scheduler_draft = insert(
+            "Patient Encounter", patient=patient.name, company=clinic.name,
+            practitioner=practitioner.name, appointment_type=appointment_type.name,
+        )
         frappe.db.commit()
         return frappe._dict(
             handoffs=handoffs, pharmacist=pharmacist, pharmacist_auth=pharmacist_auth,
             outsider_auth=outsider_auth, clinic=clinic.name, pharmacy=pharmacy.name,
+            scheduler_auth=scheduler_auth, scheduler_draft=scheduler_draft.name,
             customer=customer.name, patient=patient.name, item=item.name, batch=batch.name,
             warehouse=warehouse, expiry=expiry, bin_name=bin_name,
         )
 
 
 def request(site, method, auth, **payload):
+    return rpc_request(site, "asia_hms_integration." + method, auth, **payload)
+
+
+def rpc_request(site, method, auth, **payload):
     response = Client(application).post(
-        "/api/method/asia_hms_integration." + method,
+        "/api/method/" + method,
         base_url=f"http://{site}",
         headers={"Authorization": auth, "Accept": "application/json"},
         json=payload,
@@ -213,6 +225,27 @@ def run(site, deadlock_signal):
             or not re.fullmatch(r"[0-9]+", run_id) or site != f"phase2b-{run_id}.test"):
         raise RuntimeError("Stage A functional acceptance requires the job-owned source site.")
     fixtures = seed_fixtures(site)
+
+    # Exercise native document RPCs with the synthetic scheduling role.
+    with site_connection(site):
+        scheduler_draft = frappe.get_doc("Patient Encounter", fixtures.scheduler_draft)
+        encounter_count = frappe.db.count("Patient Encounter")
+        handoff_count = frappe.db.count(HANDOFF)
+        original = json.loads(scheduler_draft.as_json())
+    new_encounter = {field: original[field] for field in (
+        "doctype", "patient", "company", "practitioner", "appointment_type",
+    )}
+    modified_encounter = {**original, "encounter_time": "00:00:01"}
+    for method, document in (("insert", new_encounter), ("save", modified_encounter), ("submit", original)):
+        status, payload = rpc_request(site, "frappe.client." + method, fixtures.scheduler_auth, doc=document)
+        assert status == 403 and payload.get("exc_type") == "PermissionError", method
+        with site_connection(site):
+            persisted = frappe.get_doc("Patient Encounter", fixtures.scheduler_draft)
+            assert persisted.docstatus == 0
+            assert json.loads(persisted.as_json()) == original
+            assert frappe.db.count("Patient Encounter") == encounter_count
+            assert frappe.db.count(HANDOFF) == handoff_count
+    print("PASS OPD-02 synthetic scheduling role denied native encounter insert, save and submit.", flush=True)
 
     def draft(label, auth=None):
         return request(site, "invoice_draft.prepare_invoice_draft",
@@ -342,7 +375,23 @@ def run(site, deadlock_signal):
                 "reference_doctype": HANDOFF, "reference_name": fixtures.handoffs["rollback"][0],
                 "content": ["like", f"%{observed[0]}%"],
             })
-            assert inventory() == baseline
+            after_rollback = inventory()
+            assert after_rollback == baseline
+            invoice = frappe.get_doc(INVOICE, created["name"])
+            fa_03 = {
+                "sameDraftOnReplay": created["name"] == reused["name"],
+                "taxReviewPending": created["tax_review_pending"],
+                "docstatus": invoice.docstatus,
+                "updateStock": invoice.update_stock,
+                "submitDenied": True,  # The denial guard above must have passed.
+                "updateStockEditDenied": True,
+                "accountingDelta": sum(
+                    after_rollback[0][table] - baseline[0][table]
+                    for table in ("GL Entry", "Payment Ledger Entry")
+                ),
+                "stockDelta": after_rollback[0]["Stock Ledger Entry"] - baseline[0]["Stock Ledger Entry"],
+            }
+        print("Stage A native case FA-03: " + json.dumps(fa_03, sort_keys=True), flush=True)
         print("PASS linked-draft request rollback left no invoice, item, origin, backlink or audit orphan.", flush=True)
         print("PASS ledger counts and observed aggregate stock stayed unchanged through rollback.", flush=True)
 
