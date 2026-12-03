@@ -9,9 +9,11 @@ from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
 from threading import Barrier
+from traceback import walk_tb
 from unittest.mock import patch
 
 import frappe
+import frappe.app
 from erpnext.setup.setup_wizard.setup_wizard import setup_complete
 from frappe.app import application
 from frappe.model.base_document import get_controller
@@ -143,9 +145,12 @@ def seed_fixtures(site):
         add_permission("Item", item_reader, ptype="read")
         pharmacist, pharmacist_auth = actor("pharmacist", "ASIA Pharmacist", item_reader)
         insert("User Permission", user=pharmacist, allow="Item", for_value=item.name,
-               apply_to_all_doctypes=1)
+               apply_to_all_doctypes=0, applicable_for="Item")
         assert frappe.has_permission("Item", "read", doc=item, user=pharmacist)
-        for permission in ("create", "submit"):
+        unrelated_item = insert("Item", item_code="ASIA-CI-UNRELATED", item_group=item.item_group,
+                                stock_uom=item.stock_uom)
+        assert not frappe.has_permission("Item", "read", doc=unrelated_item, user=pharmacist)
+        for permission in ("create", "write", "submit"):
             assert not frappe.has_permission(INVOICE, permission, user=pharmacist)
         _, outsider_auth = actor("outsider")
         frappe.db.commit()
@@ -165,6 +170,16 @@ def request(site, method, auth, **payload):
         json=payload,
     )
     return response.status_code, response.get_json(silent=True) or {}
+
+
+def report_permission_trace(exc):
+    if isinstance(exc, frappe.PermissionError):
+        frames = []
+        for frame, lineno in walk_tb(exc.__traceback__):
+            module = frame.f_globals.get("__name__", "")
+            if module.startswith(("asia_hms_integration.", "erpnext.", "frappe.")):
+                frames.append(f"{module}.{frame.f_code.co_name}:{lineno}")
+        print("Authorized draft permission path: " + " -> ".join(frames[-12:]), flush=True)
 
 
 def required_message(result, label):
@@ -255,7 +270,14 @@ def run(site):
             assert_unlinked("denial")
         print("PASS native role and cross-company permission denials without side effects.", flush=True)
 
-        created = required_message(draft("creation"), "Authorized draft")
+        handle_exception = frappe.app.handle_exception
+
+        def diagnose_authorized_draft(exc):
+            report_permission_trace(exc)
+            return handle_exception(exc)
+
+        with patch.object(frappe.app, "handle_exception", diagnose_authorized_draft):
+            created = required_message(draft("creation"), "Authorized draft")
         reused = required_message(draft("creation"), "Idempotent draft")
         assert created["already_created"] is False and reused["already_created"] is True
         assert created["name"] == reused["name"]
@@ -263,6 +285,8 @@ def run(site):
         with site_connection(site):
             assert_owned_draft("creation", created["name"])
             invoice = frappe.get_doc(INVOICE, created["name"])
+            for permission in ("write", "submit"):
+                assert not frappe.has_permission(INVOICE, permission, doc=invoice, user=fixtures.pharmacist)
             try:
                 invoice.run_method("before_submit")
             except frappe.PermissionError:
