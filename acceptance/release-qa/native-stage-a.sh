@@ -54,10 +54,15 @@ initialize_stage_a_apps sites/apps.txt
 db_password=$(openssl rand -hex 24)
 admin_password=$(openssl rand -hex 24)
 printf '::add-mask::%s\n' "$db_password" "$admin_password"
+# Keep the disposable engine's raw output on container-local tmpfs only.
 docker run --detach --name "$db" --publish 127.0.0.1::3306 \
+  --log-driver none --tmpfs /run/asia-diagnostics:rw,noexec,nosuid,nodev,mode=0700,size=8m \
+  --entrypoint /bin/sh \
   --env "MARIADB_ROOT_PASSWORD=$db_password" --env 'MARIADB_ROOT_HOST=%' \
   mariadb:11.8@sha256:73c35e8483b56390cc98f8d6d9840244bd03c929aea7109490641b9389a18088 \
-  --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci >/dev/null
+  -c '(umask 077; : >/run/asia-diagnostics/mariadb.err) && exec /usr/local/bin/docker-entrypoint.sh "$@" >>/run/asia-diagnostics/mariadb.err 2>&1' asia-mariadb \
+  mariadbd --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci \
+  --skip-log-error --innodb-print-all-deadlocks=ON --innodb-deadlock-report=FULL >/dev/null
 docker run --detach --name "$redis" --publish 127.0.0.1::6379 \
   redis:6.2-alpine@sha256:3f9c6e23ed6bea3b41d0ef709fc164c1a0b7c00d5a21a60e0e9c33ada5496881 >/dev/null
 db_port=$(docker port "$db" 3306/tcp | cut -d: -f2)
@@ -66,6 +71,12 @@ export MYSQL_PWD="$db_password"
 timeout 90 bash -c 'until mariadb --protocol=TCP -h 127.0.0.1 -P "$1" -u root -Nse "SELECT 1" >/dev/null 2>&1; do sleep 2; done' _ "$db_port"
 timeout 30 bash -c 'until [[ $(redis-cli -h 127.0.0.1 -p "$1" ping 2>/dev/null) == PONG ]]; do sleep 1; done' _ "$redis_port"
 mariadb --protocol=TCP -h 127.0.0.1 -P "$db_port" -u root -Nse 'SELECT VERSION()'
+# Fail closed before sending requests if the expected private logging path is unavailable.
+test "$(docker inspect --format '{{.HostConfig.LogConfig.Type}}' "$db")" = none
+docker exec "$db" test -s /run/asia-diagnostics/mariadb.err
+test "$(docker exec "$db" stat -c %a /run/asia-diagnostics/mariadb.err)" = 600
+test "$(mariadb --protocol=TCP -h 127.0.0.1 -P "$db_port" -u root -Nse \
+  "SELECT @@GLOBAL.innodb_print_all_deadlocks = 1 AND @@GLOBAL.innodb_deadlock_report = 'FULL' AND COALESCE(@@GLOBAL.log_error, '') = ''")" = 1
 unset MYSQL_PWD
 for key in redis_cache redis_queue redis_socketio; do
   bench set-config -g "$key" "redis://127.0.0.1:$redis_port"
@@ -114,12 +125,10 @@ observe_deadlock() {
     sleep 0.05
   done
   [[ -s "$deadlock_signal" ]] || return 0
-  # Use the existing disposable principal on a separate loopback connection.
-  # Raw monitor text goes only through the pipe and is never printed or saved.
-  if ! MYSQL_PWD="$db_password" timeout 10 mariadb --protocol=TCP -h 127.0.0.1 -P "$db_port" -u root \
-      --batch --raw --skip-column-names -e 'SHOW ENGINE INNODB STATUS' 2>/dev/null |
+  # Stream the private error log directly to the sanitizer before teardown.
+  if ! timeout 10 docker exec "$db" cat /run/asia-diagnostics/mariadb.err 2>/dev/null |
       "$bench_python" -I -B -S "$source_tree/acceptance/release-qa/native-stage-a-deadlock.py" "$deadlock_signal"; then
-    printf '%s\n' 'Stage A InnoDB monitor query or parser failed.'
+    printf '%s\n' 'Stage A InnoDB private-log read or parser failed.'
   fi
 }
 observe_deadlock &

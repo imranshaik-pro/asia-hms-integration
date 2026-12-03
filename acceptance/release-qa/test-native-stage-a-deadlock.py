@@ -10,9 +10,8 @@ import unittest
 
 PARSER = Path(__file__).with_name("native-stage-a-deadlock.py")
 correlated_deadlock = runpy.run_path(str(PARSER))["correlated_deadlock"]
-REPORT = """------------------------
-LATEST DETECTED DEADLOCK
-------------------------
+REPORT = """2026-12-03 15:41:13 40 [Note] InnoDB: Transactions deadlock detected, dumping detailed information.
+2026-12-03 15:41:13 40 [Note] InnoDB:
 *** (1) TRANSACTION:
 TRANSACTION 101, ACTIVE 0 sec
 MariaDB thread id 40, OS thread handle 0, query id 15 secret-user
@@ -27,10 +26,9 @@ TRANSACTION 102, ACTIVE 0 sec
 MariaDB thread id 41, OS thread handle 0, query id 16
 *** WAITING FOR THIS LOCK TO BE GRANTED:
 RECORD LOCKS space id 1 page no 5 n bits 72 index parent of table {q}private_schema{q}.{q}tabDrug Prescription{q} trx id 102 lock mode S locks gap before rec waiting
-*** WE ROLL BACK TRANSACTION (1)
-------------
-TRANSACTIONS
-------------
+2026-12-03 15:41:13 40 [Note] InnoDB: *** CONFLICTING WITH:
+RECORD LOCKS space id 1 page no 5 n bits 72 index parent of table {q}private_schema{q}.{q}tabDrug Prescription{q} trx id 101 lock_mode X locks gap before rec
+2026-12-03 15:41:13 40 [Note] InnoDB: *** WE ROLL BACK TRANSACTION (1)
 """.format(q=chr(96))
 
 
@@ -51,12 +49,24 @@ class DeadlockReportTests(unittest.TestCase):
                 self.assertIsNone(evidence["victim_slot"])
                 self.assertEqual(len(evidence["transactions"]), 2)
 
+    def test_event_selection_rejects_ambiguous_victim(self):
+        unrelated = REPORT.replace("thread id 40,", "thread id 90,").replace("thread id 41,", "thread id 91,")
+        self.assertEqual(correlated_deadlock(unrelated + REPORT + unrelated, 40)[0], "correlated")
+        self.assertEqual(correlated_deadlock(REPORT + unrelated + REPORT, 40), ("ambiguous_victim_events", None))
+        self.assertEqual(correlated_deadlock("unrelated startup log", 40), ("missing_deadlock_event", None))
+
+    def test_report_order_does_not_invent_missing_conflict(self):
+        text = REPORT.replace("trx id 102 lock mode S", "trx id 999 lock mode S", 1)
+        _, evidence = correlated_deadlock(text, 40)
+        self.assertEqual(evidence["transactions"][0]["reported_conflicting_slots"], [])
+        self.assertEqual(evidence["transactions"][1]["reported_conflicting_slots"], [1])
+
     def test_valid_cycle_and_redacted_cli(self):
         status, evidence = correlated_deadlock(REPORT, 40)
         self.assertEqual(status, "correlated")
         waiting, blocking = evidence["transactions"]
-        self.assertEqual((waiting["session"], waiting["waits_for_slot"]), (40, 2))
-        self.assertEqual((blocking["session"], blocking["waits_for_slot"]), (41, 1))
+        self.assertEqual((waiting["session"], waiting["reported_conflicting_slots"]), (40, [2]))
+        self.assertEqual((blocking["session"], blocking["reported_conflicting_slots"]), (41, [1]))
         self.assertEqual(waiting["locks"][0]["scope"], "record")
         self.assertEqual(waiting["locks"][1]["owner_transaction"], 102)
         self.assertEqual(blocking["locks"][0]["scope"], "gap")

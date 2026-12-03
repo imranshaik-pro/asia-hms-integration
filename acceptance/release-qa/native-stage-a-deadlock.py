@@ -1,4 +1,4 @@
-"""Print only correlated lock metadata from the disposable MariaDB monitor."""
+"""Print only correlated lock metadata from the disposable MariaDB error log."""
 
 import json
 import re
@@ -22,21 +22,17 @@ MODE = re.compile(r"\block[_ ]mode (IS|IX|S|X|AUTO-INC)\b")
 VICTIM = re.compile(r"\*{3} WE ROLL BACK TRANSACTION \((\d+)\)")
 
 
-def correlated_deadlock(text, victim_session):
-    if not text.strip():
-        return "empty_monitor", None
-    sections = re.split(r"(?m)^-{5,}\s*\n([^\n]+)\n-{5,}\s*$", text)
-    section = next((sections[i + 1] for i in range(1, len(sections), 2)
-                    if sections[i].strip() == "LATEST DETECTED DEADLOCK"), None)
-    if section is None:
-        return "missing_deadlock_section", None
+LOG_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z)?\s+\d+ \[Note\] InnoDB:\s*")
+EVENT_START = "Transactions deadlock detected, dumping detailed information."
 
+
+def parse_event(section, victim_session):
     transactions = {}
     slot = None
     relationship = None
     victim = None
     for line in section.splitlines():
-        line = line.strip()
+        line = LOG_PREFIX.sub("", line).strip()
         if match := TRANSACTION.fullmatch(line):
             slot = int(match[1])
             transactions[slot] = {"slot": slot, "locks": []}
@@ -80,13 +76,45 @@ def correlated_deadlock(text, victim_session):
     if victim_session not in report_sessions:
         return "unrelated_request_sessions", None
     cycle = list(transactions.values())
-    for current, blocker in zip(cycle, cycle[1:] + cycle[:1]):
-        current["waits_for_slot"] = blocker["slot"]
+    by_id = {tx["transaction"]: tx for tx in cycle if "transaction" in tx}
+    for current in cycle:
+        own_id = current.get("transaction")
+        requests = {
+            (lock["table"], lock.get("index")) for lock in current["locks"]
+            if lock["relationship"] == "waits" and lock.get("owner_transaction") == own_id
+        }
+        current["reported_conflicting_slots"] = sorted({
+            by_id[owner]["slot"] for lock in current["locks"]
+            if lock["relationship"] == "conflicts_with"
+            and (owner := lock.get("owner_transaction")) in by_id and owner != own_id
+            and (lock["table"], lock.get("index")) in requests
+        })
     reported_victim = transactions.get(victim, {}).get("session")
     if reported_victim != victim_session:
         victim = None
     status = "correlated" if victim is not None else "correlated_victim_slot_unavailable"
-    return status, {"victim_slot": victim if victim in transactions else None, "transactions": cycle}
+    return status, {"victim_session": victim_session, "victim_slot": victim, "transactions": cycle}
+
+
+def correlated_deadlock(text, victim_session):
+    events = []
+    for line in text.splitlines():
+        if LOG_PREFIX.match(line) and LOG_PREFIX.sub("", line).strip() == EVENT_START:
+            events.append([])
+        elif events:
+            events[-1].append(line)
+
+    if not events:
+        return "missing_deadlock_event", None
+    outcomes = [parse_event("\n".join(lines), victim_session) for lines in events]
+    matches = [(status, data) for status, data in outcomes if data is not None]
+    if len(matches) > 1:
+        return "ambiguous_victim_events", None
+    if matches:
+        return matches[0]
+    if len(outcomes) == 1:
+        return outcomes[0]
+    return "no_correlated_event", None
 
 
 if __name__ == "__main__":
