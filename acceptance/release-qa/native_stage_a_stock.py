@@ -131,9 +131,18 @@ def reserve_stock(insert, fixtures, quantity, rate):
     return order
 
 
-def assert_validation_denial(result, expected_message):
+def assert_validation_denial(result, expected_message, scenario):
     status, payload = result
-    assert status == 417 and payload.get("exc_type") == "ValidationError"
+    exception = payload.get("exc_type")
+    if exception not in (
+        "ValidationError", "PermissionError", "AuthenticationError",
+        "QueryDeadlockError", "DoesNotExistError", "DataError", "TypeError",
+    ):
+        exception = "unavailable"
+    assert status == 417 and exception == "ValidationError", (
+        f"Native batch case {scenario}: HTTP {status}, exception={exception}; "
+        "expected HTTP 417 ValidationError"
+    )
     messages = json.loads(payload.get("_server_messages", "[]"))
     assert any(expected_message in json.loads(message).get("message", "")
                for message in messages), "Unexpected validation reason."

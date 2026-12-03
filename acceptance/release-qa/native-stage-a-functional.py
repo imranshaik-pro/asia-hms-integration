@@ -322,12 +322,29 @@ def run(site, deadlock_signal):
 
     stock_cases = fixtures.stock_cases
     name, row = fixtures.handoffs["creation"]
-    for batch, expiry, reason in (
-        (stock_cases.expired, stock_cases.expired_date, "expires today or has already expired"),
-        (stock_cases.small, fixtures.expiry, "Insufficient batch stock"),
-        (stock_cases.wrong_warehouse, fixtures.expiry, "Insufficient batch stock"),
+    handle_batch_exception = frappe.app.handle_exception
+
+    def diagnose_batch_denial(exc):
+        if type(exc) is not frappe.ValidationError:
+            frames = []
+            for frame, lineno in walk_tb(exc.__traceback__):
+                module = frame.f_globals.get("__name__", "")
+                if module.startswith(("asia_hms_integration.", "erpnext.", "frappe.")):
+                    frames.append(f"{module}.{frame.f_code.co_name}:{lineno}")
+            print("Unexpected native batch failure path: " + " -> ".join(frames[-20:]), flush=True)
+        return handle_batch_exception(exc)
+
+    def require_review_denial(scenario, batch, expiry, reason):
+        with patch.object(frappe.app, "handle_exception", diagnose_batch_denial):
+            result = review_batch(name, row, batch, expiry)
+        native_stock.assert_validation_denial(result, reason, scenario)
+
+    for scenario, batch, expiry, reason in (
+        ("expiry", stock_cases.expired, stock_cases.expired_date, "expires today or has already expired"),
+        ("shortage", stock_cases.small, fixtures.expiry, "Insufficient batch stock"),
+        ("warehouse", stock_cases.wrong_warehouse, fixtures.expiry, "Insufficient batch stock"),
     ):
-        native_stock.assert_validation_denial(review_batch(name, row, batch, expiry), reason)
+        require_review_denial(scenario, batch, expiry, reason)
         with site_connection(site):
             assert frappe.db.get_value(HANDOFF, name, "status") == "Quantity Reviewed"
             assert_unlinked("creation")
@@ -341,9 +358,7 @@ def run(site, deadlock_signal):
         ) == AVAILABLE
         frappe.db.commit()
         reserved = inventory()
-    native_stock.assert_validation_denial(
-        review_batch(name, row, fixtures.batch, fixtures.expiry), "Insufficient batch stock",
-    )
+    require_review_denial("reserved", fixtures.batch, fixtures.expiry, "Insufficient batch stock")
     with site_connection(site):
         assert inventory() == reserved
         assert frappe.db.get_value(HANDOFF, name, "status") == "Quantity Reviewed"
