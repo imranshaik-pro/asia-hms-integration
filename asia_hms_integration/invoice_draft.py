@@ -186,9 +186,7 @@ def _draft_items(handoff, settings, currency):
     return line_items
 
 
-@frappe.whitelist(methods=["POST"])
-def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
-    """Create (once) an inert, visibly tax-pending pre-tax estimate."""
+def _authorize_draft(handoff_name, demo_acknowledged):
     _require_roles({"ASIA Pharmacist"})
     settings = _settings()
     _require_handoff_sharing(settings)
@@ -196,8 +194,37 @@ def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
         frappe.throw(_("Acknowledge this is tax-pending draft preparation only."))
     if not isinstance(handoff_name, str) or not handoff_name.strip():
         frappe.throw(_("Specify a prescription handoff."))
+    return settings
 
-    encounter, handoff = lock_prescription(handoff_name, settings)
+
+@frappe.whitelist(methods=["POST"])
+def prepare_invoice_draft(handoff_name, demo_acknowledged=0):
+    """Create (once) an inert, visibly tax-pending pre-tax estimate."""
+    request = getattr(frappe.local, "request", None)
+    can_restart = (
+        request is not None
+        and request.method == "POST"
+        and request.path in (
+            f"/api/method/{__name__}.prepare_invoice_draft",
+            f"/api/v1/method/{__name__}.prepare_invoice_draft",
+        )
+        and frappe.db.db_type == "mariadb"
+        and frappe.db.transaction_writes == 0
+        and not frappe.db._disable_transaction_control
+    )
+    settings = _authorize_draft(handoff_name, demo_acknowledged)
+    try:
+        encounter, handoff = lock_prescription(handoff_name, settings)
+    except frappe.QueryDeadlockError as exc:
+        cause = exc.__cause__
+        if (not can_restart or frappe.db.transaction_writes
+                or not cause or cause.args[:1] != (1020,)):
+            raise
+        # MariaDB rolled back the stale snapshot. Reset Frappe's transaction
+        # state before reauthorizing and obtaining fresh documents and locks.
+        frappe.db.rollback()
+        settings = _authorize_draft(handoff_name, demo_acknowledged)
+        encounter, handoff = lock_prescription(handoff_name, settings)
     if handoff.status != "Batch Data Reviewed" or not (
         handoff.quantity_reviewed_at and handoff.batch_reviewed_at and handoff.batch_stock_checked_at
     ):

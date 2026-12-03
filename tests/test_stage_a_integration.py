@@ -14,6 +14,10 @@ class Doc(SimpleNamespace):
         return getattr(self, field, None)
 
 
+class QueryDeadlockError(Exception):
+    pass
+
+
 class StageAIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.today = date(2030, 1, 1)
@@ -35,7 +39,9 @@ class StageAIntegrationTests(unittest.TestCase):
         self.db = Mock(side_effect=self.read_value)
         frappe = Doc(
             _=lambda text: text, throw=self.reject, PermissionError=PermissionError,
-            session=Doc(user="synthetic-pharmacist"), flags=self.flags, db=Doc(get_value=self.db),
+            session=Doc(user="synthetic-pharmacist"), flags=self.flags, local=Doc(),
+            db=Doc(get_value=self.db, db_type="mariadb", transaction_writes=0,
+                   _disable_transaction_control=False, rollback=Mock()), QueryDeadlockError=QueryDeadlockError,
             whitelist=lambda **options: lambda fn: fn, get_roles=lambda user: self.roles,
             get_single=lambda doctype: self.settings, get_doc=self.read_doc, get_all=self.read_list,
         )
@@ -135,3 +141,100 @@ class StageAIntegrationTests(unittest.TestCase):
         self.assertEqual(hook, "asia_hms_integration.invoice_draft.block_linked_invoice_submission")
         with self.assertRaisesRegex(PermissionError, "submission is disabled"):
             getattr(self.service, hook.rsplit(".", 1)[-1])(self.invoice)
+
+    def enable_invoice_rpc(self):
+        self.service.frappe.local.request = Doc(
+            method="POST", path="/api/method/asia_hms_integration.invoice_draft.prepare_invoice_draft",
+        )
+
+    @staticmethod
+    def conflict(code):
+        error = QueryDeadlockError()
+        error.__cause__ = RuntimeError(code, "synthetic MariaDB error")
+        return error
+
+    def test_snapshot_conflict_restarts_and_reuses_competing_committed_draft(self):
+        self.service.prepare_invoice_draft("H", 1)
+        winner, invoice, origin = self.handoff, self.invoice, self.origin
+        self.handoff = Doc(**vars(winner))
+        self.handoff.draft_sales_invoice = None
+        self.enable_invoice_rpc()
+        locked_reads = 0
+
+        def read_doc(doctype, name=None, **kwargs):
+            nonlocal locked_reads
+            if doctype == "ASIA Rx Handoff" and kwargs.get("for_update"):
+                locked_reads += 1
+                if locked_reads == 1:
+                    self.assertIsNone(self.handoff.draft_sales_invoice)
+                    raise self.conflict(1020)
+            return self.read_doc(doctype, name, **kwargs)
+
+        def rollback():
+            self.handoff = winner
+
+        with (patch.object(self.service.frappe, "get_doc", side_effect=read_doc) as read,
+              patch.object(self.service.frappe.db, "rollback", side_effect=rollback) as restart,
+              patch.object(self.service, "_authorize_draft", wraps=self.service._authorize_draft) as authorize):
+            response = self.service.prepare_invoice_draft("H", 1)
+        self.assertTrue(response["already_created"])
+        self.assertEqual(response["name"], invoice.name)
+        restart.assert_called_once_with()
+        self.assertEqual(authorize.call_count, 2)
+        self.assertEqual(locked_reads, 2)
+        self.assertFalse(any(isinstance(call.args[0], dict) for call in read.call_args_list))
+        invoice.insert.assert_called_once()
+        origin.insert.assert_called_once()
+        winner.save.assert_called_once()
+        winner.add_comment.assert_called_once()
+
+    def test_snapshot_conflict_reruns_role_validation(self):
+        self.enable_invoice_rpc()
+        self.service.frappe.db.rollback.side_effect = self.roles.clear
+        with patch.object(self.service, "lock_prescription", side_effect=self.conflict(1020)) as lock:
+            with self.assertRaises(PermissionError):
+                self.service.prepare_invoice_draft("H", 1)
+        lock.assert_called_once()
+        self.service.frappe.db.rollback.assert_called_once_with()
+        self.assertIsNone(self.invoice)
+
+    def test_second_snapshot_conflict_propagates_without_retry(self):
+        self.enable_invoice_rpc()
+        first, second = self.conflict(1020), self.conflict(1020)
+        with patch.object(self.service, "lock_prescription", side_effect=[first, second]) as lock:
+            with self.assertRaises(QueryDeadlockError) as raised:
+                self.service.prepare_invoice_draft("H", 1)
+        self.assertIs(raised.exception, second)
+        self.assertEqual(lock.call_count, 2)
+        self.service.frappe.db.rollback.assert_called_once_with()
+        self.assertIsNone(self.invoice)
+
+    def test_other_codes_or_non_owned_transactions_are_not_restarted(self):
+        db = self.service.frappe.db
+        for code, rpc, writes, transaction_control_disabled in (
+            (1213, True, 0, False), (1205, True, 0, False), (1020, False, 0, False),
+            (1020, True, 1, False), (1020, True, 0, True),
+        ):
+            with self.subTest(code=code, rpc=rpc, writes=writes, disabled=transaction_control_disabled):
+                if rpc:
+                    self.enable_invoice_rpc()
+                else:
+                    self.service.frappe.local.request = None
+                db.transaction_writes = writes
+                db._disable_transaction_control = transaction_control_disabled
+                error = self.conflict(code)
+                with patch.object(self.service, "lock_prescription", side_effect=error) as lock:
+                    with self.assertRaises(QueryDeadlockError) as raised:
+                        self.service.prepare_invoice_draft("H", 1)
+                self.assertIs(raised.exception, error)
+                lock.assert_called_once()
+                db.rollback.assert_not_called()
+
+    def test_snapshot_conflict_after_lock_acquisition_is_not_restarted(self):
+        self.enable_invoice_rpc()
+        error = self.conflict(1020)
+        with patch.object(self.service, "require_matching_origin", side_effect=error):
+            with self.assertRaises(QueryDeadlockError) as raised:
+                self.service.prepare_invoice_draft("H", 1)
+        self.assertIs(raised.exception, error)
+        self.service.frappe.db.rollback.assert_not_called()
