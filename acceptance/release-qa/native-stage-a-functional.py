@@ -592,6 +592,12 @@ def run(site, deadlock_signal):
     lab_order = run_path(str(
         Path(__file__).resolve().parents[1] / "laboratory" / "native_stage_a_lab_order.py"
     ))
+    native_admission = run_path(str(
+        Path(__file__).resolve().parents[1] / "ipd-nursing" / "native_stage_a_ipd_admission.py"
+    ))
+    lab_denial = run_path(str(
+        Path(__file__).resolve().parents[1] / "laboratory" / "native_stage_a_lab_order_denial.py"
+    ))
     registration = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_registration_scope.py"
     ))
@@ -606,6 +612,10 @@ def run(site, deadlock_signal):
                            rpc_request, required_message)),
         ("LAB-01", partial(lab_order["run"], site, fixtures, site_connection, insert, actor, rpc_request,
                            required_message, inventory)),
+        ("IPD-01", partial(native_admission["run"], site, fixtures, site_connection, insert, actor,
+                           rpc_request, inventory)),
+        ("LAB-02-direct", partial(lab_denial["run"], site, fixtures, site_connection, insert,
+                                  rpc_request, inventory)),
         ("batch-authorization", partial(
             stock_edges["run_review_edges"], site, fixtures, site_connection, insert, request, rpc_request,
             required_message, native_stock.assert_validation_denial, QUANTITY, inventory,

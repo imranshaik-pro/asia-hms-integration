@@ -68,7 +68,14 @@ def cancellation_snapshot(encounter, handoff, inventory):
     ]
     invoices = {doctype: frappe.db.count(doctype)
                 for doctype in ("Sales Invoice", "Sales Invoice Item", "ASIA Invoice Origin")}
-    return encounter.as_dict(), handoff.as_dict(), native_links, audit, invoices, inventory()
+    dispensing = {
+        doctype: frappe.get_all(doctype, fields=["*"], order_by="name")
+        for doctype in (
+            "ASIA Dispensing Event", "ASIA Dispensing Fill",
+            "ASIA Dispensing Allocation", "ASIA Dispensing Ownership",
+        )
+    }
+    return encounter.as_dict(), handoff.as_dict(), native_links, audit, invoices, dispensing, inventory()
 
 
 def run(site, fixtures, site_connection, request, rpc_request, required_message, quantity, inventory,
