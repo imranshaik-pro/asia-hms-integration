@@ -72,3 +72,9 @@
 # Preserve new R12 source pins across checkouts.
 /asia_hms_integration/native_initial_release.py -text
 /tests/test_native_initial_release.py -text
+
+# Preserve new R13 source pins across checkouts.
+/asia_hms_integration/initial_release_stores.py -text
+/tests/test_initial_release_stores.py -text
+/asia_hms_integration/asia_hms_integration/doctype/asia_consultation_origin/asia_consultation_origin.py -text
+/asia_hms_integration/asia_hms_integration/doctype/asia_registration_decision/asia_registration_decision.py -text

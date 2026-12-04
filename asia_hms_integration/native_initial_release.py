@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from asia_hms_integration.consultation_draft_service import prepare_consultation_draft
+from asia_hms_integration.initial_release_stores import ConsultationOrigins
 from asia_hms_integration.patient_identity_resolution import Identity, PatientCandidate, identity_audit, match_patient
 from asia_hms_integration.scoped_appointment_workflow import change_appointment
 
@@ -49,7 +50,10 @@ def prepare_registration(frappe, scope, intake, *, clinic, identity, request_id,
         intake.check_request(actor, clinic, request_id, identity, confirmed_internal_id)
         previous = intake.read_decision(actor, clinic, request_id)
         if previous is not None:
-            if previous.patient_id and not scope.has_patient(actor, clinic, previous.patient_id):
+            if previous.patient_id and (
+                not scope.has_patient(actor, clinic, previous.patient_id)
+                or not scope.can_review(actor, clinic, previous.patient_id)
+            ):
                 raise PermissionError("Registration preparation denied.")
             if previous.patient_id:
                 frappe.get_doc("Patient", previous.patient_id, for_update=True).check_permission("read")
@@ -113,10 +117,38 @@ class AppointmentOperations:
         return self.policy.can_check_in(appointment)
 
     def has_dependencies(self, appointment):
-        return self.policy.has_dependencies(self.documents[appointment.name])
+        document = self.documents[appointment.name]
+        if any(document.get(field) for field in (
+            "service_request", "procedure_prescription", "insurance_coverage", "insurance_policy", "invoiced",
+        )):
+            return True
+        for doctype, filters in (
+            ("Patient Encounter", {"appointment": appointment.name}),
+            ("Sales Invoice Item", {"reference_dt": "Patient Appointment", "reference_dn": appointment.name}),
+        ):
+            if self.frappe.db.get_value(doctype, filters, "name", for_update=True):
+                return True
+        return self.policy.has_dependencies(document)
 
     def slot_available(self, appointment, *, exclude):
-        return self.policy.slot_available(appointment, exclude=exclude)
+        site = self.policy.site_timezone()
+        start, end = appointment.start.astimezone(site), appointment.end.astimezone(site)
+        if start.date() != end.date() or not self.policy.slot_available(appointment, exclude=exclude):
+            return False
+        # Capacity-one scope, with a current read under the shared lock.
+        conflict = self.frappe.db.sql(
+            """SELECT name FROM `tabPatient Appointment`
+               WHERE appointment_date = %(day)s AND name != %(excluded)s
+                 AND status NOT IN ('Cancelled', 'Closed')
+                 AND (patient = %(patient)s OR practitioner = %(practitioner)s OR service_unit = %(unit)s)
+                 AND appointment_time < %(ends)s
+                 AND ADDTIME(appointment_time, SEC_TO_TIME(duration * 60)) > %(starts)s
+               LIMIT 1 FOR UPDATE""",
+            {"day": start.date(), "excluded": exclude or "", "patient": appointment.patient,
+             "practitioner": appointment.practitioner, "unit": appointment.service_unit,
+             "starts": start.time(), "ends": end.time()},
+        )
+        return not conflict
 
     def schedule_fields(self, proposed):
         fields = self.policy.schedule_fields(proposed)
@@ -172,6 +204,7 @@ class ConsultationOperations:
     def __init__(self, frappe, persistence):
         self.frappe = frappe
         self.persistence = persistence
+        self.origins = ConsultationOrigins(frappe)
 
     def transaction(self):
         return savepoint(self.frappe)
@@ -195,7 +228,7 @@ class ConsultationOperations:
         return self.persistence.lock_customer_scope(patient_id)
 
     def read_owned_draft(self, encounter_id):
-        owned = self.persistence.read_owned_draft(encounter_id)
+        owned = self.origins.read_owned_draft(encounter_id)
         if owned is None:
             return None
         invoice = self.frappe.get_doc("Sales Invoice", owned.name, for_update=True)
@@ -218,6 +251,7 @@ class ConsultationOperations:
         invoice.insert()
         invoice.reload()
         self.check_invoice(invoice, draft)
+        self.origins.stage_draft(invoice.name, draft)
         return invoice.name
 
     @staticmethod
@@ -232,13 +266,13 @@ class ConsultationOperations:
             raise ValueError("Native invoice item differs from approved charge.")
 
     def read_draft_projection(self, name):
-        return self.persistence.read_draft_projection(name)
+        return self.origins.read_draft_projection(name)
 
     def insert_origin(self, encounter, name, draft):
-        self.persistence.insert_origin(encounter, name, draft)
+        self.origins.insert_origin(encounter, name, draft)
 
     def record_preparation(self, actor, encounter, name, company):
-        self.persistence.record_preparation(actor, encounter, name, company)
+        self.origins.record_preparation(actor, encounter, name, company)
 
 
 def prepare_native_consultation(frappe, persistence, *, encounter_id, patient_id, company):

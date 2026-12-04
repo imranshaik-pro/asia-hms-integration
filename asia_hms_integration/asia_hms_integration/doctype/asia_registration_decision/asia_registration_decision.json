@@ -1,0 +1,77 @@
+{
+  "doctype": "DocType",
+  "name": "ASIA Registration Decision",
+  "module": "ASIA HMS Integration",
+  "field_order": [
+    "actor",
+    "clinic",
+    "request_id",
+    "request_fingerprint",
+    "decision",
+    "reason_code",
+    "patient",
+    "review_state",
+    "decided_at"
+  ],
+  "fields": [
+    {
+      "fieldname": "actor",
+      "fieldtype": "Link",
+      "label": "Actor",
+      "options": "User",
+      "reqd": 1
+    },
+    {
+      "fieldname": "clinic",
+      "fieldtype": "Link",
+      "label": "Clinic",
+      "options": "Company",
+      "reqd": 1
+    },
+    {
+      "fieldname": "request_id",
+      "fieldtype": "Data",
+      "label": "Request Id",
+      "reqd": 1
+    },
+    {
+      "fieldname": "request_fingerprint",
+      "fieldtype": "Data",
+      "label": "Request Fingerprint",
+      "reqd": 1
+    },
+    {
+      "fieldname": "decision",
+      "fieldtype": "Select",
+      "label": "Decision",
+      "options": "new\nexisting\nreview",
+      "reqd": 1
+    },
+    {
+      "fieldname": "reason_code",
+      "fieldtype": "Data",
+      "label": "Reason Code",
+      "reqd": 1
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient",
+      "options": "Patient"
+    },
+    {
+      "fieldname": "review_state",
+      "fieldtype": "Select",
+      "label": "Review State",
+      "options": "Pending\nNot Required",
+      "reqd": 1
+    },
+    {
+      "fieldname": "decided_at",
+      "fieldtype": "Datetime",
+      "label": "Decided At",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}

@@ -1,0 +1,43 @@
+{
+  "doctype": "DocType",
+  "name": "ASIA Consultation Origin",
+  "module": "ASIA HMS Integration",
+  "field_order": [
+    "encounter",
+    "sales_invoice",
+    "company",
+    "draft_snapshot"
+  ],
+  "fields": [
+    {
+      "fieldname": "encounter",
+      "fieldtype": "Link",
+      "label": "Encounter",
+      "options": "Patient Encounter",
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "sales_invoice",
+      "fieldtype": "Link",
+      "label": "Sales Invoice",
+      "options": "Sales Invoice",
+      "reqd": 1,
+      "unique": 1
+    },
+    {
+      "fieldname": "company",
+      "fieldtype": "Link",
+      "label": "Company",
+      "options": "Company",
+      "reqd": 1
+    },
+    {
+      "fieldname": "draft_snapshot",
+      "fieldtype": "Long Text",
+      "label": "Draft Snapshot",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}
