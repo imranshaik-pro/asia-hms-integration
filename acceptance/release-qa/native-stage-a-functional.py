@@ -596,6 +596,26 @@ def run(site, deadlock_signal):
     native_admission = run_path(str(
         Path(__file__).resolve().parents[1] / "ipd-nursing" / "native_stage_a_ipd_admission.py"
     ))
+    inpatient_boundary = run_path(str(
+        Path(__file__).resolve().parents[1] / "ipd-nursing" / "native_stage_a_inpatient_boundary.py"
+    ))
+    admission_session = None
+
+    def verify_admission():
+        nonlocal admission_session
+        admission_session = native_admission["run"](
+            site, fixtures, site_connection, insert, actor, rpc_request, inventory,
+        )
+
+    def verify_inpatient_boundary():
+        if admission_session is None:
+            print("Stage A partial BOUNDARY-01 unavailable: native admission failed.", flush=True)
+            return
+        admission, auth = admission_session
+        inpatient_boundary["run"](
+            site, fixtures, admission, auth, site_connection, rpc_request, required_message, inventory,
+        )
+
     lab_denial = run_path(str(
         Path(__file__).resolve().parents[1] / "laboratory" / "native_stage_a_lab_order_denial.py"
     ))
@@ -613,8 +633,8 @@ def run(site, deadlock_signal):
                            rpc_request, required_message)),
         ("LAB-01", partial(lab_order["run"], site, fixtures, site_connection, insert, actor, rpc_request,
                            required_message, inventory)),
-        ("IPD-01", partial(native_admission["run"], site, fixtures, site_connection, insert, actor,
-                           rpc_request, inventory)),
+        ("IPD-01", verify_admission),
+        ("BOUNDARY-01 probe", verify_inpatient_boundary),
         ("LAB-02-direct", partial(lab_denial["run"], site, fixtures, site_connection, insert,
                                   rpc_request, inventory)),
         ("batch-authorization", partial(
