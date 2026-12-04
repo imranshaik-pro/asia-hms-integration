@@ -1,6 +1,7 @@
 """Exercise native encounter cancellation and pharmacist scope on Stage A."""
 
 import json
+from functools import partial
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import patch
@@ -54,7 +55,23 @@ def _links(encounter, handoff):
             "handoff": handoff.name, "downstream": []}
 
 
-def run(site, fixtures, site_connection, request, rpc_request, required_message, quantity):
+def cancellation_snapshot(encounter, handoff, inventory):
+    native_links = {
+        doctype: [frappe.get_doc(doctype, name).as_dict() for name in
+                  frappe.get_all(doctype, filters={"order_group": encounter.name}, order_by="name", pluck="name")]
+        for doctype in ("Medication Request", "Service Request")
+    }
+    audit = [
+        frappe.get_all("Comment", filters={"reference_doctype": doc.doctype, "reference_name": doc.name},
+                       fields=["*"], order_by="name")
+        for doc in (encounter, handoff)
+    ]
+    invoices = {doctype: frappe.db.count(doctype)
+                for doctype in ("Sales Invoice", "Sales Invoice Item", "ASIA Invoice Origin")}
+    return encounter.as_dict(), handoff.as_dict(), native_links, audit, invoices, inventory()
+
+
+def run(site, fixtures, site_connection, request, rpc_request, required_message, quantity, inventory):
     """Run through the caller's job-owned fixture connection and pharmacist RPC."""
     records = {}
     seen = set()
@@ -78,7 +95,7 @@ def run(site, fixtures, site_connection, request, rpc_request, required_message,
             assert encounter.name not in seen
             seen.add(encounter.name)
             before_links = _links(encounter, handoff)
-            before_state = (encounter.as_dict(), handoff.as_dict())
+            before_state = cancellation_snapshot(encounter, handoff, inventory)
         blockers = []
         raise_link_error = delete_doc.raise_link_exists_exception
 
@@ -97,7 +114,7 @@ def run(site, fixtures, site_connection, request, rpc_request, required_message,
             with site_connection(site):
                 retained = frappe.get_doc(ENCOUNTER, before_links["encounter"])
                 retained_handoff = frappe.get_doc(HANDOFF, handoff_name)
-                assert (retained.as_dict(), retained_handoff.as_dict()) == before_state
+                assert cancellation_snapshot(retained, retained_handoff, inventory) == before_state
                 assert _links(retained, retained_handoff) == before_links
             print("Stage A OPD-04 link blocker: " + json.dumps({
                 "scenario": label, "linked_doctypes": sorted(set(blockers)), "rolled_back": True,
@@ -163,7 +180,7 @@ def run_scope(site, fixtures, site_connection, rpc_request, required_message):
 
 
 def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc_request,
-                    required_message, quantity):
+                    required_message, quantity, inventory, run_independent_cases):
     """Create OPD-only records after the stock acceptance invariants were verified."""
     with site_connection(site):
         seed = frappe.get_doc(HANDOFF, fixtures.handoffs["creation"][0])
@@ -198,7 +215,11 @@ def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc
             source.appointment_type, prescription.copy(),
         )
         frappe.db.commit()
-    run_scope(site, fixtures, site_connection, rpc_request, required_message)
     exclusions = run_path(str(Path(__file__).with_name("native_stage_a_opd_exclusions.py")))
-    exclusions["run"](site, fixtures, site_connection, insert, rpc_request, required_message)
-    run(site, fixtures, site_connection, request, rpc_request, required_message, quantity)
+    run_independent_cases((
+        ("OPD-05", partial(run_scope, site, fixtures, site_connection, rpc_request, required_message)),
+        ("OPD-03", partial(exclusions["run"], site, fixtures, site_connection, insert,
+                           rpc_request, required_message)),
+        ("OPD-04", partial(run, site, fixtures, site_connection, request, rpc_request,
+                           required_message, quantity, inventory)),
+    ))

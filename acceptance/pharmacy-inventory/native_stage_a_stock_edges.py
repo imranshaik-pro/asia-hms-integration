@@ -4,6 +4,7 @@ import json
 from decimal import Decimal
 
 import frappe
+from frappe.permissions import add_permission, update_permission_property
 from frappe.utils import nowdate
 
 from native_stage_a_stock import available_qty, require_job_site
@@ -139,13 +140,29 @@ def _deny_invoice_write(invoice_name, user, action, expected_reasons):
         frappe.set_user("Administrator")
 
 
-def run_invoice_guards(site, invoice_name, site_connection, actor, inventory):
+def run_invoice_guards(site, invoice_name, fixtures, site_connection, insert, actor, inventory):
     with site_connection(site):
         require_job_site()
-        account_user, _token = actor("accounts-guard", "Accounts Manager")
+        invoice = frappe.get_doc(INVOICE, invoice_name)
+        assert invoice.company == fixtures.pharmacy and len(invoice.items) == 1
+        assert invoice.items[0].item_code == fixtures.item and invoice.debit_to
+        lookup = insert("Role", role_name="ASIA CI Guard Lookup").name
+        add_permission("Item", lookup, ptype="read")
+        add_permission("Account", lookup, ptype="select")
+        update_permission_property("Account", lookup, 0, "read", value=0)
+        account_user, _token = actor("accounts-guard", "Accounts Manager", lookup)
+        for doctype, target in (("Item", fixtures.item), ("Account", invoice.debit_to)):
+            insert("User Permission", user=account_user, allow=doctype, for_value=target,
+                   apply_to_all_doctypes=0, applicable_for=doctype)
+        assert frappe.has_permission("Item", "read", doc=fixtures.item, user=account_user)
+        assert not frappe.has_permission("Item", "read", doc="ASIA-CI-UNRELATED", user=account_user)
+        clinic_account = frappe.db.get_value("Company", fixtures.clinic, "default_receivable_account")
+        assert clinic_account and clinic_account != invoice.debit_to
+        assert frappe.has_permission("Account", "select", doc=invoice.debit_to, user=account_user)
+        assert not frappe.has_permission("Account", "select", doc=clinic_account, user=account_user)
         frappe.db.commit()
         baseline = inventory()
-        original = frappe.get_doc(INVOICE, invoice_name).as_dict()
+        original = invoice.as_dict()
         _deny_invoice_write(invoice_name, account_user, "edit", ("Draft invoices cannot update stock or use POS.",))
         assert frappe.get_doc(INVOICE, invoice_name).as_dict() == original
         assert inventory() == baseline

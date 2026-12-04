@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 from runpy import run_path
 from threading import Barrier, local
@@ -225,6 +226,21 @@ def required_message(result, label):
         f"{label} failed with HTTP {status}, exception type {payload.get('exc_type')}"
     )
     return payload["message"]
+
+
+def run_independent_cases(cases):
+    """Preserve independent evidence and return a failing result for any failed case."""
+    failures = []
+    for label, attempt in cases:
+        try:
+            attempt()
+        except Exception as exc:
+            kind = type(exc).__name__
+            allowed = {"AssertionError", "PermissionError", "ValidationError", "LinkExistsError", "RuntimeError"}
+            failures.append(f"{label}: {kind if kind in allowed else 'unexpected exception'}")
+            print(f"FAIL independent Stage A scenario {failures[-1]}", flush=True)
+    if failures:
+        raise AssertionError("Independent Stage A failures: " + ", ".join(failures))
 
 
 def run(site, deadlock_signal):
@@ -558,19 +574,23 @@ def run(site, deadlock_signal):
     }, sort_keys=True), flush=True)
 
 
-    # Run independent stock scenarios after preserving the primary workflow evidence.
-    stock_edges["run_review_edges"](
-        site, fixtures, site_connection, insert, request, rpc_request, required_message,
-        native_stock.assert_validation_denial, QUANTITY, inventory,
-    )
-    stock_edges["run_invoice_guards"](site, created["name"], site_connection, actor, inventory)
-    stock_edges["run_uom_receipt"](site, fixtures, site_connection, insert)
-
-    # Run independent clinical scenarios after preserving stock and billing evidence.
+    registration = run_path(str(
+        Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_registration_scope.py"
+    ))
     opd = run_path(str(Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_cancel.py"))
-    opd["run_after_stock"](
-        site, fixtures, site_connection, insert, actor, request, rpc_request, required_message, QUANTITY,
-    )
+    run_independent_cases((
+        ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
+                           rpc_request, required_message)),
+        ("batch-authorization", partial(
+            stock_edges["run_review_edges"], site, fixtures, site_connection, insert, request, rpc_request,
+            required_message, native_stock.assert_validation_denial, QUANTITY, inventory,
+        )),
+        ("PH-05", partial(stock_edges["run_invoice_guards"], site, created["name"], fixtures,
+                          site_connection, insert, actor, inventory)),
+        ("alternate-UOM", partial(stock_edges["run_uom_receipt"], site, fixtures, site_connection, insert)),
+        ("OPD-03/04/05", partial(opd["run_after_stock"], site, fixtures, site_connection, insert, actor,
+                                request, rpc_request, required_message, QUANTITY, inventory, run_independent_cases)),
+    ))
 
 
 if __name__ == "__main__":

@@ -141,4 +141,10 @@ if ! touch "$functional_done"; then
   kill "$observer_pid" 2>/dev/null || true
 fi
 wait "$observer_pid" || printf '%s\n' 'Stage A InnoDB observer failed.'
-exit "$functional_status"
+restore_reconciliation_status=0
+(cd sites && "$bench_python" -B "$source_tree/acceptance/pharmacy-inventory/native_stage_a_restore_reconciliation.py" \
+  "$source_site" "$restore_site" "$db_port") || restore_reconciliation_status=$?
+if (( functional_status != 0 )); then
+  exit "$functional_status"
+fi
+exit "$restore_reconciliation_status"
