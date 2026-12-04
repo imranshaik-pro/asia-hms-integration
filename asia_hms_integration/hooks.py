@@ -28,11 +28,23 @@ doc_events = {
         "on_cancel": "asia_hms_integration.handoff.on_encounter_cancel",
     },
     "Sales Invoice": {
-        "validate": "asia_hms_integration.invoice_draft.protect_linked_draft",
+        "validate": [
+            "asia_hms_integration.invoice_draft.protect_linked_draft",
+            "asia_hms_integration.initial_release_hooks.guard_consultation_invoice",
+        ],
         "before_insert": "asia_hms_integration.invoice_draft.block_linked_invoice_copy",
-        "before_submit": "asia_hms_integration.invoice_draft.block_linked_invoice_submission",
-        "on_trash": "asia_hms_integration.invoice_draft.block_linked_invoice_removal",
-        "before_rename": "asia_hms_integration.invoice_draft.block_linked_invoice_rename",
+        "before_submit": [
+            "asia_hms_integration.invoice_draft.block_linked_invoice_submission",
+            "asia_hms_integration.initial_release_hooks.guard_consultation_invoice",
+        ],
+        "on_trash": [
+            "asia_hms_integration.invoice_draft.block_linked_invoice_removal",
+            "asia_hms_integration.initial_release_hooks.guard_consultation_invoice",
+        ],
+        "before_rename": [
+            "asia_hms_integration.invoice_draft.block_linked_invoice_rename",
+            "asia_hms_integration.initial_release_hooks.guard_consultation_invoice",
+        ],
     },
 }
 

@@ -622,6 +622,9 @@ def run(site, deadlock_signal):
     registration = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_registration_scope.py"
     ))
+    identity_decision = run_path(str(
+        Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_identity_decision.py"
+    ))
     opd = run_path(str(Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_cancel.py"))
     signed_handoff = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_signed_handoff.py"
@@ -631,6 +634,8 @@ def run(site, deadlock_signal):
                            actor, rpc_request, required_message, inventory)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
+        ("REG-02 preparation", partial(identity_decision["run"], site, fixtures, site_connection, insert,
+                                       actor, rpc_request, required_message)),
         ("LAB-01", partial(lab_order["run"], site, fixtures, site_connection, insert, actor, rpc_request,
                            required_message, inventory)),
         ("IPD-01", verify_admission),

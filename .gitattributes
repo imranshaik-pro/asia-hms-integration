@@ -78,3 +78,8 @@
 /tests/test_initial_release_stores.py -text
 /asia_hms_integration/asia_hms_integration/doctype/asia_consultation_origin/asia_consultation_origin.py -text
 /asia_hms_integration/asia_hms_integration/doctype/asia_registration_decision/asia_registration_decision.py -text
+
+# Preserve new R14 source pins across checkouts.
+/asia_hms_integration/registration_preparation_api.py -text
+/tests/test_registration_preparation_api.py -text
+/asia_hms_integration/initial_release_hooks.py -text

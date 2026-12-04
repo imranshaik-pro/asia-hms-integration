@@ -137,7 +137,7 @@ class StageAIntegrationTests(unittest.TestCase):
 
     def test_registered_submit_hook_rejects_inert_draft(self):
         self.service.prepare_invoice_draft("H", 1)
-        hook = doc_events["Sales Invoice"]["before_submit"]
+        hook = doc_events["Sales Invoice"]["before_submit"][0]
         self.assertEqual(hook, "asia_hms_integration.invoice_draft.block_linked_invoice_submission")
         with self.assertRaisesRegex(PermissionError, "submission is disabled"):
             getattr(self.service, hook.rsplit(".", 1)[-1])(self.invoice)
