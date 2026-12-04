@@ -578,7 +578,12 @@ def run(site, deadlock_signal):
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_registration_scope.py"
     ))
     opd = run_path(str(Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_cancel.py"))
+    signed_handoff = run_path(str(
+        Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_signed_handoff.py"
+    ))
     run_independent_cases((
+        ("OPD-01", partial(signed_handoff["run"], site, fixtures, site_connection, insert,
+                           actor, rpc_request, required_message)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
         ("batch-authorization", partial(

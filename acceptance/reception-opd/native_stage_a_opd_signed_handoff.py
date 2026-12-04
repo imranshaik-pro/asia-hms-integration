@@ -1,0 +1,105 @@
+"""Verify appointment-to-handoff identity through native Stage A operations."""
+import json
+
+import frappe
+from frappe.utils import nowdate
+
+from asia_hms_integration.handoff import on_encounter_submit
+
+
+ENCOUNTER = "Patient Encounter"
+HANDOFF = "ASIA Rx Handoff"
+APPOINTMENT = "Patient Appointment"
+
+
+def run(site, fixtures, site_connection, insert, actor, rpc_request, required_message):
+    with site_connection(site):
+        existing = frappe.get_doc(HANDOFF, fixtures.handoffs["creation"][0])
+        template = frappe.get_doc(ENCOUNTER, existing.source_encounter)
+        source_row = template.drug_prescription[0]
+        prescription = {
+            field: source_row.get(field) for field in (
+                "drug_code", "drug_name", "period", "dosage_form",
+                "dosage_by_interval", "interval", "interval_uom",
+            )
+        }
+        settings = frappe.get_single("ASIA Integration Settings")
+        assert (settings.clinic_company, settings.pharmacy_company) == (fixtures.clinic, fixtures.pharmacy)
+        physician, auth = actor("opd-signing", "Physician")
+        practitioner = insert("Healthcare Practitioner", first_name="ASIA CI Signing Prescriber", user_id=physician)
+        baseline = frappe.db.count(HANDOFF)
+        frappe.db.commit()
+
+    def native(method, label, **fields):
+        return required_message(rpc_request(site, "frappe.client." + method, auth, **fields), label)
+
+    today = nowdate()
+    appointment = native("insert", "OPD-01 appointment", doc={
+        "doctype": APPOINTMENT, "patient": template.patient, "company": fixtures.clinic,
+        "appointment_for": "Practitioner", "practitioner": practitioner.name,
+        "appointment_type": template.appointment_type, "appointment_date": today,
+        "appointment_time": "09:00:00", "duration": 15,
+    })
+    draft = native("insert", "OPD-01 draft encounter", doc={
+        "doctype": ENCOUNTER, "patient": template.patient, "company": fixtures.clinic,
+        "practitioner": practitioner.name, "appointment": appointment["name"],
+        "appointment_type": template.appointment_type, "encounter_date": today,
+        "drug_prescription": [prescription],
+    })
+    assert draft["docstatus"] == 0
+    handoff_filters = {"source_encounter": draft["name"]}
+    with site_connection(site):
+        draft_handoffs = frappe.db.count(HANDOFF, handoff_filters)
+        assert draft_handoffs == 0 and frappe.db.count(HANDOFF) == baseline
+
+    signed = native("submit", "OPD-01 signed encounter", doc=draft)
+    assert signed["name"] == draft["name"] and signed["docstatus"] == 1
+    with site_connection(site):
+        encounter = frappe.get_doc(ENCOUNTER, signed["name"])
+        appointment_doc = frappe.get_doc(APPOINTMENT, appointment["name"])
+        assert encounter.docstatus == 1 and encounter.modified_by == physician
+        assert len(encounter.drug_prescription) == 1
+        assert encounter.appointment == appointment_doc.name
+        assert appointment_doc.patient == encounter.patient == template.patient
+        assert appointment_doc.practitioner == encounter.practitioner == practitioner.name
+        assert appointment_doc.company == encounter.company == fixtures.clinic
+        submitted_names = frappe.get_all(HANDOFF, filters=handoff_filters, pluck="name")
+        assert len(submitted_names) == 1 and frappe.db.count(HANDOFF) == baseline + 1
+        handoff = frappe.get_doc(HANDOFF, submitted_names[0])
+        assert handoff.status == "Pending" and len(handoff.items) == 1
+        source_links = {
+            "appointment": appointment_doc.name, "encounter": encounter.name,
+            "sourceRow": encounter.drug_prescription[0].name, "patient": encounter.patient,
+            "practitioner": encounter.practitioner, "clinicCompany": encounter.company,
+            "pharmacyCompany": fixtures.pharmacy,
+        }
+        source_encounter = frappe.get_doc(ENCOUNTER, handoff.source_encounter)
+        observed_links = {
+            "appointment": source_encounter.appointment, "encounter": handoff.source_encounter,
+            "sourceRow": handoff.items[0].source_row, "patient": handoff.patient,
+            "practitioner": handoff.practitioner, "clinicCompany": handoff.clinic_company,
+            "pharmacyCompany": handoff.pharmacy_company,
+        }
+        assert observed_links == source_links and all(source_links.values())
+        assert handoff.items[0].medication_item == encounter.drug_prescription[0].drug_code
+        original = handoff.as_dict()
+
+        # Replay the actual post-submit integration callback without resubmitting the document.
+        frappe.set_user(physician)
+        try:
+            encounter.check_permission("submit")
+            on_encounter_submit(encounter)
+        finally:
+            frappe.set_user("Administrator")
+        replayed_names = frappe.get_all(HANDOFF, filters=handoff_filters, pluck="name")
+        assert replayed_names == submitted_names and frappe.db.count(HANDOFF) == baseline + 1
+        assert frappe.get_doc(HANDOFF, replayed_names[0]).as_dict() == original
+        frappe.db.rollback()
+
+    aliases = {key: "synthetic-opd01-" + key for key in source_links}
+    print("Stage A native case OPD-01: " + json.dumps({
+        "draftHandoffs": draft_handoffs, "submittedHandoffs": len(submitted_names),
+        "replayedHandoffs": len(replayed_names), "signedDocstatus": int(encounter.docstatus),
+        "status": handoff.status, "replayIdsMatch": replayed_names == submitted_names,
+        "observedLinks": aliases, "sourceLinks": aliases,
+    }, sort_keys=True), flush=True)

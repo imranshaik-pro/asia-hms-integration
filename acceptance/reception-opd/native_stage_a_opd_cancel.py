@@ -71,14 +71,13 @@ def cancellation_snapshot(encounter, handoff, inventory):
     return encounter.as_dict(), handoff.as_dict(), native_links, audit, invoices, inventory()
 
 
-def run(site, fixtures, site_connection, request, rpc_request, required_message, quantity, inventory):
-    """Run through the caller's job-owned fixture connection and pharmacist RPC."""
+def run(site, fixtures, site_connection, request, rpc_request, required_message, quantity, inventory,
+        run_independent_cases):
+    """Verify each native transition independently while requiring both for OPD-04."""
     records = {}
     seen = set()
-    for label, before_status, after_status in (
-        ("pending", "Pending", "Cancelled"),
-        ("reviewed", "Quantity Reviewed", "Review Required"),
-    ):
+
+    def verify(label, before_status, after_status):
         handoff_name, row = fixtures.opd_cancellations[label]
         if label == "reviewed":
             result = request(
@@ -134,6 +133,10 @@ def run(site, fixtures, site_connection, request, rpc_request, required_message,
                 "encounterDocstatus": int(encounter.docstatus),
                 "beforeLinks": normalized, "afterLinks": normalized,
             }
+    run_independent_cases((
+        ("OPD-04-pending", partial(verify, "pending", "Pending", "Cancelled")),
+        ("OPD-04-reviewed", partial(verify, "reviewed", "Quantity Reviewed", "Review Required")),
+    ))
     print("Stage A native case OPD-04: " + json.dumps(records, sort_keys=True), flush=True)
 
 
@@ -221,5 +224,5 @@ def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc
         ("OPD-03", partial(exclusions["run"], site, fixtures, site_connection, insert,
                            rpc_request, required_message)),
         ("OPD-04", partial(run, site, fixtures, site_connection, request, rpc_request,
-                           required_message, quantity, inventory)),
+                           required_message, quantity, inventory, run_independent_cases)),
     ))
