@@ -62,3 +62,9 @@
 /asia_hms_integration/invoice_draft.py.bak-before-admin-switch-removal export-ignore
 *.sh text eol=lf
 /.github/workflows/native-stage-a.yml text eol=lf
+
+# Preserve the added R11 byte-level regression inputs.
+/asia_hms_integration/patient_identity_resolution.py -text
+/asia_hms_integration/scoped_appointment_workflow.py -text
+/asia_hms_integration/consultation_draft_service.py -text
+/tests/test_initial_release_services.py -text
