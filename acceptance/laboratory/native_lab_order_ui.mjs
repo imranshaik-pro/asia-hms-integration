@@ -38,3 +38,49 @@ export async function verifyLabOrderUiDenial({ page, origin, restrictedUser, sna
     assert.ok(isDeepStrictEqual(after, before), "Synthetic clinical or downstream records changed");
     return { routes: { ui: "deny", directWrite: "deny" }, before, after, createdOrders: [], createdResults: [] };
 }
+
+// Invoke on a disposable synthetic Desk only. The caller provides fixture names
+// and a field/value shown to be valid on a separate positive-control document,
+// plus read-only snapshots of both targets, their children and downstream state.
+export async function verifyLabRecordUiDenial({ page, origin, restrictedUser, fixtures, snapshot }) {
+    const site = new URL(origin);
+    assert.equal(site.protocol, "http:");
+    assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(site.hostname));
+    assert.ok(site.port && site.pathname === "/" && !site.username && !site.password && !site.search && !site.hash);
+    assert.match(restrictedUser, /^asia-native-[a-z0-9-]+@example\.invalid$/);
+
+    const session = await page.request.get(new URL("/api/method/frappe.auth.get_logged_user", site).href);
+    assert.equal(session.status(), 200);
+    assert.equal((await session.json()).message, restrictedUser);
+    const before = await snapshot();
+    const targets = [
+        { doctype: "Lab Test", route: "lab-test", fixture: fixtures.result },
+        { doctype: "Sample Collection", route: "sample-collection", fixture: fixtures.specimen },
+    ];
+    for (const target of targets) {
+        const { name, field, value } = target.fixture;
+        assert.ok(typeof name === "string" && name.length > 0);
+        assert.match(field, /^[a-z][a-z0-9_]*$/);
+        assert.ok(typeof value === "string" && value.length > 0);
+        await page.goto(new URL("/app/" + target.route + "/" + encodeURIComponent(name), site).href);
+        assert.equal(new URL(page.url()).origin, site.origin);
+        const denied = page.getByText(/Not Permitted|You do not have permission to access this page/i);
+        const form = page.getByRole("heading", { name, exact: true });
+        await denied.or(form).first().waitFor({ state: "visible" });
+        for (const action of ["Save", "Submit", "Cancel", "Amend"]) {
+            assert.equal(await page.getByRole("button", { name: action, exact: true }).count(), 0);
+        }
+        const attempt = await page.evaluate(async ({ doctype, name, field, value }) => {
+            const token = globalThis.frappe?.csrf_token;
+            if (!token) throw new Error("Synthetic Desk CSRF state is unavailable");
+            const reply = await fetch("/api/method/frappe.client.set_value", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-Frappe-CSRF-Token": token },
+                body: JSON.stringify({ doctype, name, fieldname: field, value }),
+            });
+            return { status: reply.status, exception: (await reply.json()).exc_type };
+        }, { doctype: target.doctype, name, field, value });
+        assert.deepEqual(attempt, { status: 403, exception: "PermissionError" });
+        assert.ok(isDeepStrictEqual(await snapshot(), before), "Synthetic laboratory or downstream records changed");
+    }
+}
