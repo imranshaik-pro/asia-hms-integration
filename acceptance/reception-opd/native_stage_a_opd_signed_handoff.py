@@ -1,7 +1,10 @@
 """Verify appointment-to-handoff identity through native Stage A operations."""
 import json
+from traceback import walk_tb
+from unittest.mock import patch
 
 import frappe
+import frappe.app
 from frappe.utils import nowdate
 
 from asia_hms_integration.handoff import on_encounter_submit
@@ -35,7 +38,37 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         frappe.db.commit()
 
     def native(method, label, **fields):
-        return required_message(rpc_request(site, "frappe.client." + method, auth, **fields), label)
+        handle_exception = frappe.app.handle_exception
+
+        def observe_error(exc):
+            locations = []
+            for frame, lineno in walk_tb(exc.__traceback__):
+                module = frame.f_globals.get("__name__", "")
+                if module.startswith(("frappe.", "healthcare.", "erpnext.", "asia_hms_integration.")):
+                    locations.append(f"{module}.{frame.f_code.co_name}:{lineno}")
+            print(f"{label} native error path: " + " -> ".join(locations[-14:]), flush=True)
+            return handle_exception(exc)
+
+        with patch.object(frappe.app, "handle_exception", observe_error):
+            result = rpc_request(site, "frappe.client." + method, auth, **fields)
+        status, payload = result
+        if status != 200 or not isinstance(payload.get("message"), dict):
+            exception = payload.get("exc_type")
+            allowed = {"PermissionError", "DoesNotExistError", "LinkValidationError", "OverlapError",
+                       "MandatoryError", "ValidationError", "TypeError", "AttributeError"}
+            known_reasons = {
+                "Please set a Customer linked to the Patient": "patient-customer-link",
+                "Patient already has an appointment booked for the same day": "appointment-overlap",
+                "Could not find": "invalid-link",
+                "Value missing for": "mandatory-field",
+                "Not permitted": "native-permission",
+            }
+            messages = payload.get("_server_messages")
+            codes = sorted(code for text, code in known_reasons.items()
+                           if isinstance(messages, str) and text in messages)
+            print(f"{label}: HTTP {status}, exception={exception if exception in allowed else 'unavailable'}, "
+                  f"reason={','.join(codes) if codes else 'unclassified'}", flush=True)
+        return required_message(result, label)
 
     appointment = native("insert", "OPD-01 appointment", doc={
         "doctype": APPOINTMENT, "patient": template.patient, "company": fixtures.clinic,

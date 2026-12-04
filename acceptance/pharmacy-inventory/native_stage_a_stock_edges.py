@@ -225,10 +225,15 @@ def run_uom_receipt(site, fixtures, site_connection, insert, inventory):
 
         # Keep the approved synthetic receipt, then try to issue more than it
         # contains using the same alternate UOM and the same batch.
-        from erpnext.stock.stock_ledger import NegativeStockError
+        from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
+            BatchNegativeStockError,
+        )
 
         baseline = inventory()
+        handoff = fixtures.handoffs["creation"][0]
+        handoff_baseline = review_snapshot(handoff)
         demand = Decimal("2")
+        assert demand * factor == Decimal("4")
         try:
             issue = insert(
                 "Stock Entry", company=fixtures.pharmacy, purpose="Material Issue",
@@ -240,17 +245,18 @@ def run_uom_receipt(site, fixtures, site_connection, insert, inventory):
                 }],
             )
             assert Decimal(str(issue.items[0].transfer_qty)) == demand * factor == Decimal("4")
-            try:
-                issue.submit()
-            except NegativeStockError as exc:
-                assert "negative stock" in str(exc).lower() or "to complete this transaction" in str(exc)
-                assert (batch.name in str(exc) or item.name in str(exc)) and fixtures.warehouse in str(exc)
-            else:
-                raise AssertionError("Native alternate-UOM issue accepted insufficient batch stock.")
+            issue.submit()
+        except BatchNegativeStockError as exc:
+            reason = str(exc)
+            assert "has negative stock" in reason and all(
+                value in reason for value in (batch.name, item.name, fixtures.warehouse)
+            ), "Unexpected native batch shortage reason."
+        else:
+            raise AssertionError("Native alternate-UOM issue accepted insufficient batch stock.")
         finally:
             frappe.db.rollback()
 
-        assert inventory() == baseline
+        assert inventory() == baseline and review_snapshot(handoff) == handoff_baseline
         assert available_qty(batch.name, fixtures.warehouse, item.name) == stock_qty
         print("PASS native alternate-UOM shortage: rejected 2 packs (4 stock units) with 3 available; no residual writes.",
               flush=True)
