@@ -32,7 +32,10 @@ doc_events = {
             "asia_hms_integration.invoice_draft.protect_linked_draft",
             "asia_hms_integration.initial_release_hooks.guard_consultation_invoice",
         ],
-        "before_insert": "asia_hms_integration.invoice_draft.block_linked_invoice_copy",
+        "before_insert": [
+            "asia_hms_integration.invoice_draft.block_linked_invoice_copy",
+            "asia_hms_integration.initial_release_hooks.guard_consultation_insert",
+        ],
         "before_submit": [
             "asia_hms_integration.invoice_draft.block_linked_invoice_submission",
             "asia_hms_integration.initial_release_hooks.guard_consultation_invoice",

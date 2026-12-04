@@ -629,7 +629,10 @@ def run(site, deadlock_signal):
     signed_handoff = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_signed_handoff.py"
     ))
+    consultation = run_path(str(Path(__file__).with_name("native_stage_a_consultation.py")))
     run_independent_cases((
+        ("Consultation draft probe", partial(consultation["run"], site, fixtures, site_connection,
+                                            insert, actor, rpc_request, required_message, inventory)),
         ("OPD-01", partial(signed_handoff["run"], site, fixtures, site_connection, insert,
                            actor, rpc_request, required_message, inventory)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,

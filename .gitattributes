@@ -83,3 +83,7 @@
 /asia_hms_integration/registration_preparation_api.py -text
 /tests/test_registration_preparation_api.py -text
 /asia_hms_integration/initial_release_hooks.py -text
+
+# Preserve new R15 source pins across checkouts.
+/asia_hms_integration/consultation_preparation_api.py -text
+/tests/test_consultation_preparation_api.py -text

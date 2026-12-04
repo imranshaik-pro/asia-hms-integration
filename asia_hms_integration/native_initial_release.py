@@ -248,7 +248,12 @@ class ConsultationOperations:
                 "reference_dt": "Patient Encounter", "reference_dn": draft.encounter,
             }],
         })
-        invoice.insert()
+        previous = self.frappe.flags.get("asia_consultation_invoice")
+        self.frappe.flags.asia_consultation_invoice = invoice
+        try:
+            invoice.insert()
+        finally:
+            self.frappe.flags.asia_consultation_invoice = previous
         invoice.reload()
         self.check_invoice(invoice, draft)
         self.origins.stage_draft(invoice.name, draft)
