@@ -16,8 +16,9 @@ def run(site, fixtures, site_connection, insert, rpc_request, inventory):
         item = insert("Item", item_code="ASIA-CI-LAB-DENIAL", item_name="ASIA CI Laboratory Denial",
                       item_group=frappe.db.get_value("Item", fixtures.item, "item_group"),
                       stock_uom="Nos", is_stock_item=0, is_sales_item=0)
+        department = insert("Medical Department", department="ASIA CI Laboratory Denial")
         template = insert("Lab Test Template", lab_test_name="ASIA CI Laboratory Denial",
-                          lab_test_code=item.name, lab_test_group=item.item_group, item=item.name,
+                          lab_test_code=item.name, lab_test_group=item.item_group, department=department.name, item=item.name,
                           link_existing_item=1, is_billable=0)
         document = {
             "doctype": "Service Request", "patient": source.patient, "company": fixtures.clinic,

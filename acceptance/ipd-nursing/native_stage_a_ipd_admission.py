@@ -83,4 +83,4 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, inventory):
                              "actor": "SYN-IPD-PHYSICIAN", "start": start, "end": None}],
         },
     }
-    print("Stage A native case IPD-01: " + json.dumps(evidence, sort_keys=True), flush=True)
+    print("Stage A native case IPD-01-v1: " + json.dumps(evidence, sort_keys=True), flush=True)

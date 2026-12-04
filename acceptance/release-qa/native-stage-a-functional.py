@@ -190,9 +190,9 @@ def request(site, method, auth, **payload):
     return rpc_request(site, "asia_hms_integration." + method, auth, **payload)
 
 
-def rpc_request(site, method, auth, **payload):
+def rpc_request(site, endpoint, auth, **payload):
     response = Client(application).post(
-        "/api/method/" + method,
+        "/api/method/" + endpoint,
         base_url=f"http://{site}",
         headers={"Authorization": auth, "Accept": "application/json"},
         json=payload,
@@ -247,7 +247,8 @@ def run_independent_cases(cases):
                 module = frame.f_globals.get("__name__", "")
                 filename = Path(frame.f_code.co_filename).name
                 fixture_files = {"native_stage_a_opd_signed_handoff.py", "native_stage_a_stock_edges.py",
-                                 "native_stage_a_opd_cancel.py", "native-stage-a-functional.py"}
+                                 "native_stage_a_opd_cancel.py", "native-stage-a-functional.py",
+                                 "native_stage_a_ipd_admission.py", "native_stage_a_lab_order_denial.py"}
                 if module.startswith(("frappe.", "erpnext.", "healthcare.", "asia_hms_integration.")):
                     locations.append(f"{module}.{frame.f_code.co_name}:{line}")
                 elif filename in fixture_files:
