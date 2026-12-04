@@ -178,7 +178,7 @@ def run_invoice_guards(site, invoice_name, fixtures, site_connection, insert, ac
     print("Stage A native case PH-05: " + json.dumps(evidence, sort_keys=True), flush=True)
 
 
-def run_uom_receipt(site, fixtures, site_connection, insert):
+def run_uom_receipt(site, fixtures, site_connection, insert, inventory):
     """Submit a real alternate-UOM receipt and compare ledger quantities in stock UOM."""
     with site_connection(site):
         require_job_site()
@@ -222,5 +222,37 @@ def run_uom_receipt(site, fixtures, site_connection, insert):
         assert Decimal(str(actual)) == stock_qty
         assert available_qty(batch.name, fixtures.warehouse, item.name) == stock_qty
         frappe.db.commit()
+
+        # Keep the approved synthetic receipt, then try to issue more than it
+        # contains using the same alternate UOM and the same batch.
+        from erpnext.stock.stock_ledger import NegativeStockError
+
+        baseline = inventory()
+        demand = Decimal("2")
+        try:
+            issue = insert(
+                "Stock Entry", company=fixtures.pharmacy, purpose="Material Issue",
+                stock_entry_type="Material Issue", items=[{
+                    "item_code": item.name, "qty": demand, "uom": uom.name,
+                    "stock_uom": stock_uom, "conversion_factor": factor,
+                    "s_warehouse": fixtures.warehouse, "use_serial_batch_fields": 1,
+                    "batch_no": batch.name,
+                }],
+            )
+            assert Decimal(str(issue.items[0].transfer_qty)) == demand * factor == Decimal("4")
+            try:
+                issue.submit()
+            except NegativeStockError as exc:
+                assert "negative stock" in str(exc).lower() or "to complete this transaction" in str(exc)
+                assert (batch.name in str(exc) or item.name in str(exc)) and fixtures.warehouse in str(exc)
+            else:
+                raise AssertionError("Native alternate-UOM issue accepted insufficient batch stock.")
+        finally:
+            frappe.db.rollback()
+
+        assert inventory() == baseline
+        assert available_qty(batch.name, fixtures.warehouse, item.name) == stock_qty
+        print("PASS native alternate-UOM shortage: rejected 2 packs (4 stock units) with 3 available; no residual writes.",
+              flush=True)
     print("PASS native receipt UOM conversion: 1.5 packs Ã— 2 = 3 stock units in bundle, ledger, Bin and availability.",
           flush=True)

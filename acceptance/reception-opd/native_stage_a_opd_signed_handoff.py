@@ -12,7 +12,7 @@ HANDOFF = "ASIA Rx Handoff"
 APPOINTMENT = "Patient Appointment"
 
 
-def run(site, fixtures, site_connection, insert, actor, rpc_request, required_message):
+def run(site, fixtures, site_connection, insert, actor, rpc_request, required_message, inventory):
     with site_connection(site):
         existing = frappe.get_doc(HANDOFF, fixtures.handoffs["creation"][0])
         template = frappe.get_doc(ENCOUNTER, existing.source_encounter)
@@ -28,12 +28,15 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         physician, auth = actor("opd-signing", "Physician")
         practitioner = insert("Healthcare Practitioner", first_name="ASIA CI Signing Prescriber", user_id=physician)
         baseline = frappe.db.count(HANDOFF)
+        today = nowdate()
+        downstream = ("Sales Invoice", "Sales Invoice Item", "ASIA Invoice Origin")
+        invoice_baseline = {doctype: frappe.db.count(doctype) for doctype in downstream}
+        inventory_baseline = inventory()
         frappe.db.commit()
 
     def native(method, label, **fields):
         return required_message(rpc_request(site, "frappe.client." + method, auth, **fields), label)
 
-    today = nowdate()
     appointment = native("insert", "OPD-01 appointment", doc={
         "doctype": APPOINTMENT, "patient": template.patient, "company": fixtures.clinic,
         "appointment_for": "Practitioner", "practitioner": practitioner.name,
@@ -94,6 +97,8 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         replayed_names = frappe.get_all(HANDOFF, filters=handoff_filters, pluck="name")
         assert replayed_names == submitted_names and frappe.db.count(HANDOFF) == baseline + 1
         assert frappe.get_doc(HANDOFF, replayed_names[0]).as_dict() == original
+        assert {doctype: frappe.db.count(doctype) for doctype in downstream} == invoice_baseline
+        assert inventory() == inventory_baseline
         frappe.db.rollback()
 
     aliases = {key: "synthetic-opd01-" + key for key in source_links}

@@ -59,4 +59,4 @@ jobs:
           node-version: '24.13.0'
       - name: Verify R8 checkout and run disposable acceptance
         shell: bash
-        run: bash acceptance/release-qa/native-stage-a.sh
+        run: python -I -B -S acceptance/release-qa/native-stage-a-evidence.py

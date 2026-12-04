@@ -236,9 +236,24 @@ def run_independent_cases(cases):
             attempt()
         except Exception as exc:
             kind = type(exc).__name__
-            allowed = {"AssertionError", "PermissionError", "ValidationError", "LinkExistsError", "RuntimeError"}
+            allowed = {
+                "AssertionError", "AttributeError", "LinkExistsError", "PermissionError",
+                "RuntimeError", "TypeError", "ValidationError",
+            }
             failures.append(f"{label}: {kind if kind in allowed else 'unexpected exception'}")
             print(f"FAIL independent Stage A scenario {failures[-1]}", flush=True)
+            locations = []
+            for frame, line in walk_tb(exc.__traceback__):
+                module = frame.f_globals.get("__name__", "")
+                filename = Path(frame.f_code.co_filename).name
+                fixture_files = {"native_stage_a_opd_signed_handoff.py", "native_stage_a_stock_edges.py",
+                                 "native_stage_a_opd_cancel.py", "native-stage-a-functional.py"}
+                if module.startswith(("frappe.", "erpnext.", "healthcare.", "asia_hms_integration.")):
+                    locations.append(f"{module}.{frame.f_code.co_name}:{line}")
+                elif filename in fixture_files:
+                    locations.append(f"{filename}:{line}")
+            if locations:
+                print("Stage A independent failure path: " + " -> ".join(locations[-12:]), flush=True)
     if failures:
         raise AssertionError("Independent Stage A failures: " + ", ".join(failures))
 
@@ -583,7 +598,7 @@ def run(site, deadlock_signal):
     ))
     run_independent_cases((
         ("OPD-01", partial(signed_handoff["run"], site, fixtures, site_connection, insert,
-                           actor, rpc_request, required_message)),
+                           actor, rpc_request, required_message, inventory)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
         ("batch-authorization", partial(
@@ -592,7 +607,7 @@ def run(site, deadlock_signal):
         )),
         ("PH-05", partial(stock_edges["run_invoice_guards"], site, created["name"], fixtures,
                           site_connection, insert, actor, inventory)),
-        ("alternate-UOM", partial(stock_edges["run_uom_receipt"], site, fixtures, site_connection, insert)),
+        ("alternate-UOM", partial(stock_edges["run_uom_receipt"], site, fixtures, site_connection, insert, inventory)),
         ("OPD-03/04/05", partial(opd["run_after_stock"], site, fixtures, site_connection, insert, actor,
                                 request, rpc_request, required_message, QUANTITY, inventory, run_independent_cases)),
     ))
