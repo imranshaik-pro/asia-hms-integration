@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import frappe
 import frappe.app
-from frappe.utils import nowdate
+from frappe.utils import get_datetime, nowdate
 
 from asia_hms_integration.handoff import on_encounter_submit
 
@@ -30,14 +30,20 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         assert (settings.clinic_company, settings.pharmacy_company) == (fixtures.clinic, fixtures.pharmacy)
         physician, auth = actor("opd-signing", "Physician")
         practitioner = insert("Healthcare Practitioner", first_name="ASIA CI Signing Prescriber", user_id=physician)
+        appointment_type = insert("Appointment Type", appointment_type="ASIA CI Signed OPD", default_duration=15)
+        assert appointment_type.default_duration == 15
+        zero_type = insert("Appointment Type", appointment_type="ASIA CI Zero-Length OPD", default_duration=0)
+        assert not zero_type.default_duration
         baseline = frappe.db.count(HANDOFF)
         today = nowdate()
         downstream = ("Sales Invoice", "Sales Invoice Item", "ASIA Invoice Origin")
         invoice_baseline = {doctype: frappe.db.count(doctype) for doctype in downstream}
         inventory_baseline = inventory()
+        booking_tables = (APPOINTMENT, ENCOUNTER, HANDOFF, "Event", "Comment", *downstream)
+        booking_baseline = {doctype: frappe.db.count(doctype) for doctype in booking_tables}
         frappe.db.commit()
 
-    def native(method, label, **fields):
+    def native_request(method, label, **fields):
         handle_exception = frappe.app.handle_exception
 
         def observe_error(exc):
@@ -62,24 +68,38 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
                 "Could not find": "invalid-link",
                 "Value missing for": "mandatory-field",
                 "Not permitted": "native-permission",
+                "Appointment end must be after start": "appointment-window",
             }
             messages = payload.get("_server_messages")
             codes = sorted(code for text, code in known_reasons.items()
                            if isinstance(messages, str) and text in messages)
             print(f"{label}: HTTP {status}, exception={exception if exception in allowed else 'unavailable'}, "
                   f"reason={','.join(codes) if codes else 'unclassified'}", flush=True)
-        return required_message(result, label)
+        return result
 
-    appointment = native("insert", "OPD-01 appointment", doc={
+    def native(method, label, **fields):
+        return required_message(native_request(method, label, **fields), label)
+
+    booking = {
         "doctype": APPOINTMENT, "patient": template.patient, "company": fixtures.clinic,
         "appointment_for": "Practitioner", "practitioner": practitioner.name,
-        "appointment_type": template.appointment_type, "appointment_date": today,
-        "appointment_time": "09:00:00", "duration": 15,
-    })
+        "appointment_date": today, "appointment_time": "09:00:00",
+    }
+    bad_status, bad_payload = native_request(
+        "insert", "OPD-01 zero-length appointment", doc={**booking, "appointment_type": zero_type.name},
+    )
+    assert bad_status == 417 and bad_payload.get("exc_type") == "ValidationError"
+    server_messages = bad_payload.get("_server_messages")
+    assert isinstance(server_messages, str) and "Appointment end must be after start" in server_messages
+    with site_connection(site):
+        assert {doctype: frappe.db.count(doctype) for doctype in booking_tables} == booking_baseline
+        assert inventory() == inventory_baseline
+
+    appointment = native("insert", "OPD-01 appointment", doc={**booking, "appointment_type": appointment_type.name})
     draft = native("insert", "OPD-01 draft encounter", doc={
         "doctype": ENCOUNTER, "patient": template.patient, "company": fixtures.clinic,
         "practitioner": practitioner.name, "appointment": appointment["name"],
-        "appointment_type": template.appointment_type, "encounter_date": today,
+        "appointment_type": appointment_type.name, "encounter_date": today,
         "drug_prescription": [prescription],
     })
     assert draft["docstatus"] == 0
@@ -96,6 +116,9 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         assert encounter.docstatus == 1 and encounter.modified_by == physician
         assert len(encounter.drug_prescription) == 1
         assert encounter.appointment == appointment_doc.name
+        assert appointment_doc.duration == 15
+        appointment_span = get_datetime(appointment_doc.appointment_end_datetime) - get_datetime(appointment_doc.appointment_datetime)
+        assert appointment_span.total_seconds() == 900
         assert appointment_doc.patient == encounter.patient == template.patient
         assert appointment_doc.practitioner == encounter.practitioner == practitioner.name
         assert appointment_doc.company == encounter.company == fixtures.clinic

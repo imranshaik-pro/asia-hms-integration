@@ -589,6 +589,9 @@ def run(site, deadlock_signal):
     }, sort_keys=True), flush=True)
 
 
+    lab_order = run_path(str(
+        Path(__file__).resolve().parents[1] / "laboratory" / "native_stage_a_lab_order.py"
+    ))
     registration = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_registration_scope.py"
     ))
@@ -601,6 +604,8 @@ def run(site, deadlock_signal):
                            actor, rpc_request, required_message, inventory)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
+        ("LAB-01", partial(lab_order["run"], site, fixtures, site_connection, insert, actor, rpc_request,
+                           required_message, inventory)),
         ("batch-authorization", partial(
             stock_edges["run_review_edges"], site, fixtures, site_connection, insert, request, rpc_request,
             required_message, native_stock.assert_validation_denial, QUANTITY, inventory,

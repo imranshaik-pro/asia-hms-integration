@@ -6,7 +6,7 @@ import re
 import subprocess
 
 
-CASES = re.compile(r"^Stage A native case (REG-01|REG-03|FA-03|OPD-01|OPD-03|OPD-04|OPD-05|PH-05|PH-07): (\{.*\})$")
+CASES = re.compile(r"^Stage A native case (REG-01|REG-03|FA-03|OPD-01|OPD-03|OPD-04|OPD-05|PH-05|PH-07|LAB-01): (\{.*\})$")
 SCHEDULING = "PASS OPD-02 synthetic scheduling role denied native encounter insert, save and submit."
 WORKFLOW = "imranshaik-pro/asia-hms-integration/.github/workflows/native-stage-a.yml@refs/heads/test/native-stage-a"
 
