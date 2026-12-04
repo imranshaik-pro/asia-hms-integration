@@ -4,9 +4,11 @@ import json
 
 import frappe
 
+from asia_hms_integration.native_encounter_source import validate_outpatient_source
+
 
 def run(site, fixtures, admission_name, auth, site_connection, rpc, message, inventory):
-    """Record only partial BOUNDARY-01 evidence when no handoff exists."""
+    """Check the persisted inpatient source and separately exercise the draft RPC."""
     handoff_type = "ASIA Rx Handoff"
     encounter_type = "Patient Encounter"
     downstream = (handoff_type, "Sales Invoice", "Sales Invoice Item", "ASIA Invoice Origin",
@@ -27,6 +29,8 @@ def run(site, fixtures, admission_name, auth, site_connection, rpc, message, inv
         ))
         handoff = frappe.get_doc(handoff_type, fixtures.handoffs["creation"][0])
         source = frappe.get_doc(encounter_type, handoff.source_encounter)
+        appointment = frappe.get_doc("Patient Appointment", source.appointment) if source.appointment else None
+        validate_outpatient_source(source, patient=source.patient, clinic_company=fixtures.clinic, appointment=appointment)
         prescription = {field: source.drug_prescription[0].get(field) for field in (
             "drug_code", "drug_name", "period", "dosage_form", "dosage_by_interval", "interval", "interval_uom",
         )}
@@ -50,10 +54,30 @@ def run(site, fixtures, admission_name, auth, site_connection, rpc, message, inv
         assert encounter.drug_prescription[0].drug_code == prescription["drug_code"]
         assert not frappe.db.exists(handoff_type, {"source_encounter": encounter.name})
         assert not frappe.db.exists(handoff_type, encounter.name)
+        # Satisfy the other source checks before testing the inpatient link.
+        assert encounter.practitioner == referral.practitioner
+        assert not encounter.appointment
+        assert frappe.db.get_value("Patient", encounter.patient, "inpatient_record") == admission.name
+        try:
+            validate_outpatient_source(encounter, patient=admission.patient, clinic_company=fixtures.clinic)
+        except ValueError as error:
+            assert str(error) == "A submitted outpatient encounter for the scoped patient is required."
+        else:
+            raise AssertionError("BOUNDARY-01 inpatient source validation unexpectedly succeeded")
+        assert snapshot() == before
+
+    endpoint = "asia_hms_integration.invoice_draft.prepare_invoice_draft"
+    status, payload = rpc(
+        site, endpoint, fixtures.outsider_auth,
+        handoff_name=encounter.name, demo_acknowledged=1,
+    )
+    assert (status, payload.get("exc_type")) == (403, "PermissionError")
+    assert not payload.get("message")
+    with site_connection(site):
         assert snapshot() == before
 
     status, payload = rpc(
-        site, "asia_hms_integration.invoice_draft.prepare_invoice_draft", fixtures.pharmacist_auth,
+        site, endpoint, fixtures.pharmacist_auth,
         handoff_name=encounter.name, demo_acknowledged=1,
     )
     assert (status, payload.get("exc_type")) == (404, "DoesNotExistError")
@@ -63,5 +87,6 @@ def run(site, fixtures, admission_name, auth, site_connection, rpc, message, inv
 
     print("Stage A partial BOUNDARY-01: " + json.dumps({
         "submittedInpatientEncounter": True, "outpatientHandoffs": 0,
+        "intakeSourceGuardDenied": True, "outsiderDraftDenied": True,
         "draftDenial": "missing-handoff", "draftHttpStatus": status, "downstreamUnchanged": True,
     }, sort_keys=True), flush=True)
