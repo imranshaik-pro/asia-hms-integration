@@ -14,6 +14,8 @@ from pathlib import Path
 from runpy import run_path
 from threading import Barrier, local
 from traceback import walk_tb
+
+from native_stage_a_diagnostics import RequiredResponseError
 from unittest.mock import patch
 
 import frappe
@@ -222,9 +224,8 @@ def report_draft_error_trace(exc):
 
 def required_message(result, label):
     status, payload = result
-    assert status == 200 and isinstance(payload.get("message"), dict), (
-        f"{label} failed with HTTP {status}, exception type {payload.get('exc_type')}"
-    )
+    if status != 200 or not isinstance(payload.get("message"), dict):
+        raise RequiredResponseError(result, label)
     return payload["message"]
 
 
@@ -235,7 +236,9 @@ def run_independent_cases(cases):
         try:
             attempt()
         except Exception as exc:
-            kind = type(exc).__name__
+            if isinstance(exc, RequiredResponseError):
+                exc.report()
+            kind = "AssertionError" if isinstance(exc, AssertionError) else type(exc).__name__
             allowed = {
                 "AssertionError", "AttributeError", "LinkExistsError", "PermissionError",
                 "RuntimeError", "TypeError", "ValidationError",
@@ -248,7 +251,8 @@ def run_independent_cases(cases):
                 filename = Path(frame.f_code.co_filename).name
                 fixture_files = {"native_stage_a_opd_signed_handoff.py", "native_stage_a_stock_edges.py",
                                  "native_stage_a_opd_cancel.py", "native-stage-a-functional.py",
-                                 "native_stage_a_ipd_admission.py", "native_stage_a_lab_order_denial.py"}
+                                  "native_stage_a_ipd_admission.py", "native_stage_a_lab_order_denial.py",
+                                 "native_stage_a_identity_decision.py", "native_stage_a_consultation.py"}
                 if module.startswith(("frappe.", "erpnext.", "healthcare.", "asia_hms_integration.")):
                     locations.append(f"{module}.{frame.f_code.co_name}:{line}")
                 elif filename in fixture_files:
