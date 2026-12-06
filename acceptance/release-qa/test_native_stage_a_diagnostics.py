@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
-from native_stage_a_diagnostics import (Probe, RequiredResponseError, native_failure_detail,
+from native_stage_a_diagnostics import (Probe, ProbeFailure, RequiredResponseError, inject_late_validation, native_failure_detail,
                                         observe_native_requests, response_detail)
 
 
@@ -220,6 +220,8 @@ class DiagnosticsTests(unittest.TestCase):
         marker = 'Stage A native case REG-01: {"synthetic":true}'
         fake = ['Stage A native exception diagnostic: {"scenario":"registration"}',
                 'Stage A native response diagnostic: {"httpStatus":200}',
+                'Stage A native recovery diagnostic: {"mariaDbCode":1020,"attempt":2}',
+                'PASS disposable MariaDB snapshot control: 1020 and fresh read after full rollback.',
                 'PASS partial REG-02: authenticated replay.', marker]
         process = unittest.mock.MagicMock()
         process.__enter__.return_value = process
@@ -232,6 +234,76 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertEqual(wrapper.main(), 1)
         record = log.getvalue().split("Stage A verified evidence v1: ")[1]
         self.assertEqual(json.loads(record), {**identity, "exitCode": 1, "records": [marker]})
+
+
+    def test_recovery_evidence_requires_real_second_attempt_and_is_bounded(self):
+        class QueryDeadlockError(Exception):
+            pass
+
+        class Recovery:
+            def __init__(self, replay):
+                self.replay = replay
+                self.conflict = None
+                self.frappe = SimpleNamespace(QueryDeadlockError=QueryDeadlockError)
+
+            def run(self, prepare):
+                try:
+                    return prepare()
+                except QueryDeadlockError:
+                    if not self.replay:
+                        raise
+                    self.prepare_failed = True
+                return prepare()
+
+        for replay in (False, True):
+            recovery = Recovery(replay)
+            probe = Probe("registration")
+            app = SimpleNamespace(handle_exception=lambda error: None)
+
+            def prepare():
+                if getattr(recovery, "prepare_failed", False):
+                    return 200, {"message": {}}
+                error = recovery.conflict = QueryDeadlockError("secret fixture data")
+                raise error from RuntimeError(1020, "secret SQL")
+
+            with redirect_stdout(io.StringIO()) as output, observe_native_requests(
+                app, probe, lambda: recovery.run(prepare), Recovery,
+            ) as rpc:
+                if replay:
+                    self.assertEqual(rpc(diagnostic_phase="concurrent-first")[0], 200)
+                else:
+                    with self.assertRaises(QueryDeadlockError):
+                        rpc(diagnostic_phase="concurrent-first")
+            raw = output.getvalue()
+            self.assertNotIn("secret", raw)
+            recovery_lines = [line for line in raw.splitlines() if "native recovery diagnostic:" in line]
+            self.assertEqual(len(recovery_lines), int(replay))
+            if replay:
+                self.assertEqual(json.loads(recovery_lines[0].split(": ", 1)[1]), {
+                    "scenario": "registration", "checkpoint": "concurrent-first",
+                    "attempt": 2, "mariaDbCode": 1020, "fullRollbackReturned": True,
+                })
+
+    def test_late_failure_requires_observed_native_write_and_exact_exception(self):
+        class ValidationError(Exception):
+            pass
+
+        changes = []
+        class Store:
+            def write(self):
+                changes.append("native")
+
+        def invoke():
+            try:
+                Store().write()
+            except ValidationError:
+                return 417, {"exc_type": "ValidationError"}
+
+        inject_late_validation(Store, "write", ValidationError, invoke)
+        self.assertEqual(changes, ["native"])
+        with self.assertRaises(ProbeFailure):
+            inject_late_validation(Store, "write", ValidationError,
+                                   lambda: (417, {"exc_type": "ValidationError"}))
 
 
 if __name__ == "__main__":

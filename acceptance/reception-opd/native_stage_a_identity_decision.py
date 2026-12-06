@@ -11,7 +11,9 @@ import frappe.app
 from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
 
-from native_stage_a_diagnostics import Probe, observe_native_requests
+from asia_hms_integration.initial_release_stores import RegistrationIntake
+from asia_hms_integration.native_initial_release import PreparationRecovery
+from native_stage_a_diagnostics import Probe, inject_late_validation, observe_native_requests
 
 ROLE = "ASIA Registration Reviewer"
 DECISION = "ASIA Registration Decision"
@@ -22,7 +24,7 @@ CONCURRENT_UNMATCHED = ("ASIA CI Concurrent Unmatched", "1992-07-08", "+15555550
 
 def run(site, fixtures, site_connection, insert, actor, rpc, required_message):
     with Probe("registration").collect() as probe:
-        with observe_native_requests(frappe.app, probe, rpc) as observed_rpc:
+        with observe_native_requests(frappe.app, probe, rpc, PreparationRecovery) as observed_rpc:
             run_probe(probe, site, fixtures, site_connection, insert, actor, observed_rpc)
 
 
@@ -35,6 +37,16 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
             or os.environ.get("GITHUB_REF") != "refs/heads/test/native-stage-a"
             or os.environ.get("GITHUB_RUN_ATTEMPT") != "1"):
         raise RuntimeError("Registration fixtures require the isolated first-attempt job.")
+    def state():
+        return {
+            key: tuple(frappe.get_all(table, filters=filters, pluck="name", order_by="name"))
+            for key, table, filters in (
+                ("patient", "Patient", {}), ("contact", "Contact", {}), ("customer", "Customer", {}),
+                ("decision", DECISION, {"actor": reviewer}), ("comment", "Comment", {}),
+                ("version", "Version", {}),
+            )
+        }
+
     birth, phone = "1980-01-02", "+15555550100"
     with site_connection(site):
         if frappe.conf.get("asia_registration_preparation"):
@@ -65,11 +77,11 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
         probe.require(distinct.name != patient.name)
         probe.at("baseline")
         initial_count = frappe.db.count("Patient")
-        probe.baseline = {"patient": initial_count, "decision": frappe.db.count(DECISION, {"actor": reviewer})}
+        probe.baseline = state()
+
         def snapshot():
             with site_connection(site):
-                return {"patient": frappe.db.count("Patient"),
-                        "decision": frappe.db.count(DECISION, {"actor": reviewer})}
+                return state()
 
         probe.snapshot = snapshot
         frappe.db.commit()
@@ -110,6 +122,15 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
             name, birth_date, contact = values
             return invoke(request_id, name, birth_date=birth_date, contact=contact, **kwargs)
 
+        probe.at("late-rollback")
+        before_late = snapshot()
+        late_id = uuid4().hex
+        inject_late_validation(RegistrationIntake, "record_decision", frappe.ValidationError,
+                               lambda: unmatched(late_id, SEQUENTIAL_UNMATCHED))
+        probe.compare(before_late, snapshot())
+        with site_connection(site):
+            probe.require(not frappe.db.exists(DECISION, {"actor": reviewer, "request_id": late_id}))
+        probe.at("sequential-create")
         sequential = probe.message(unmatched(sequential_id, SEQUENTIAL_UNMATCHED))
         probe.require(sequential == expected_new)
         probe.at("sequential-replay")
@@ -154,10 +175,12 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
             probe.at("review-state")
             for request_id in (review_id, shared_id):
                 receipt = frappe.db.get_value(DECISION, {"actor": reviewer, "request_id": request_id},
-                                              ["decision", "review_state", "patient", "reason_code"], as_dict=True)
+                                              ["decision", "review_state", "patient", "reason_code", "owner", "clinic", "decided_at"], as_dict=True)
                 probe.require(bool(receipt and receipt.decision == "review"
                                    and receipt.review_state == "Pending" and not receipt.patient
-                                   and receipt.reason_code == "possible-duplicate"))
+                                   and receipt.reason_code == "possible-duplicate"
+                                   and receipt.owner == reviewer and receipt.clinic == fixtures.clinic
+                                   and receipt.decided_at))
             for request_id in (sequential_id, new_id):
                 probe.require(frappe.db.count(DECISION, {"actor": reviewer, "request_id": request_id}) == 1)
                 decision = frappe.db.get_value(DECISION, {"actor": reviewer, "request_id": request_id},

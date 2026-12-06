@@ -37,7 +37,7 @@ REASONS = {
 CHECKPOINTS = {
     "consultation": frozenset("""
         setup source tariff role grants native-permissions baseline configuration
-        wrong-company generic-insert origin-disable origin-denial rollback origin-enable
+        wrong-company generic-insert origin-disable origin-denial rollback origin-enable late-rollback
         sequential-create sequential-replay sequential-readback concurrent-baseline
         concurrent-dispatch concurrent-first concurrent-second concurrent-ownership replay
         invoice-readback invoice-line origin-readback neutrality submit unsafe-edit revocation
@@ -46,13 +46,13 @@ CHECKPOINTS = {
     "registration": frozenset("""
         setup schema role actor patient-fixtures grants baseline configuration exact distinct
         review shared-attribute-review sequential-create sequential-replay concurrent-baseline
-        concurrent-dispatch concurrent-first concurrent-second forged-insert wrong-clinic
+        concurrent-dispatch concurrent-first concurrent-second forged-insert wrong-clinic late-rollback
         persistence patient-count decision-count review-state revocation revoked-request final-state cleanup
     """.split()),
 }
 STATE_FIELDS = {
     "invoice", "invoiceLine", "origin", "comment", "version", "stock", "gl", "payment",
-    "patient", "decision", "ledgerSnapshot",
+    "patient", "contact", "customer", "decision", "ledgerSnapshot",
 }
 
 
@@ -147,7 +147,7 @@ def native_failure_detail(error):
 
 
 @contextmanager
-def observe_native_requests(app, probe, rpc):
+def observe_native_requests(app, probe, rpc, recovery_class=None):
     """Observe only requests in this probe; delegate unchanged to native handlers.
 
     The request label is context-local, including the concurrent workers. This
@@ -189,8 +189,57 @@ def observe_native_requests(app, probe, rpc):
         finally:
             active.reset(token)
 
+    def observe_replay(recovery, prepare):
+        original_prepare = prepare
+        phase = active.get()
+        attempts = 0
+        eligible_conflict = False
+
+        def observed_prepare():
+            nonlocal attempts, eligible_conflict
+            attempts += 1
+            if attempts == 2 and eligible_conflict:
+                print("Stage A native recovery diagnostic: " + json.dumps({
+                    "scenario": probe.scenario, "checkpoint": phase, "attempt": 2,
+                    "mariaDbCode": 1020, "fullRollbackReturned": True,
+                }, sort_keys=True), flush=True)
+            try:
+                return original_prepare()
+            except Exception as error:
+                eligible_conflict = (attempts == 1 and error is recovery.conflict
+                                     and isinstance(error, recovery.frappe.QueryDeadlockError)
+                                     and error.__cause__ is not None
+                                     and error.__cause__.args[:1] == (1020,))
+                raise
+
+        return original_run(recovery, observed_prepare if phase is not None else prepare)
+
     with patch.object(app, "handle_exception", handle):
-        yield invoke
+        if recovery_class is None:
+            yield invoke
+        else:
+            original_run = recovery_class.run
+            with patch.object(recovery_class, "run", observe_replay):
+                yield invoke
+
+
+def inject_late_validation(owner_type, method, validation_error, request):
+    """Raise after native persistence inside one disposable request."""
+    original = getattr(owner_type, method)
+    observed = False
+
+    def fail_after_write(instance, *args, **kwargs):
+        nonlocal observed
+        original(instance, *args, **kwargs)
+        observed = True
+        raise validation_error("Synthetic late transaction rollback control.")
+
+    with patch.object(owner_type, method, fail_after_write):
+        status, payload = request()
+    if (not observed or status != 417 or type(payload) is not dict
+            or payload.get("exc_type") != validation_error.__name__):
+        raise ProbeFailure("Late rollback control did not reach the expected failure.")
+
 
 
 class RequiredResponseError(AssertionError):

@@ -10,13 +10,14 @@ from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
 
 from asia_hms_integration.consultation_preparation_api import ROLE
-from asia_hms_integration.initial_release_stores import ORIGIN
-from native_stage_a_diagnostics import Probe, observe_native_requests
+from asia_hms_integration.initial_release_stores import ORIGIN, ConsultationOrigins
+from asia_hms_integration.native_initial_release import PreparationRecovery
+from native_stage_a_diagnostics import Probe, inject_late_validation, observe_native_requests
 
 
 def run(site, fixtures, site_connection, insert, actor, rpc, message, inventory):
     with Probe("consultation").collect() as probe:
-        with observe_native_requests(frappe.app, probe, rpc) as observed_rpc:
+        with observe_native_requests(frappe.app, probe, rpc, PreparationRecovery) as observed_rpc:
             run_probe(probe, site, fixtures, site_connection, insert, actor, observed_rpc, inventory)
 
 
@@ -110,8 +111,8 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             probe.at("invoice-line")
         probe.require(len(invoice.items) == 1, expected=1, actual=len(invoice.items))
         line = invoice.items[0]
-        probe.require((line.item_code, line.reference_dt, line.reference_dn, Decimal(str(line.rate))) == (
-            item.name, "Patient Encounter", encounter.name, Decimal("250"),
+        probe.require((line.item_code, line.reference_dt, line.reference_dn, Decimal(str(line.rate)), Decimal(str(line.qty))) == (
+            item.name, "Patient Encounter", encounter.name, Decimal("250"), Decimal("1"),
         ))
         if detailed:
             probe.at("origin-readback")
@@ -146,6 +147,11 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             probe.at("origin-enable")
             update_permission_property(ORIGIN, ROLE, 0, "create", value=1)
             frappe.db.commit()
+        probe.at("late-rollback")
+        before_late = snapshot()
+        inject_late_validation(ConsultationOrigins, "record_preparation", frappe.ValidationError,
+                               lambda: prepare(encounter=sequential_source))
+        probe.compare(before_late, snapshot())
         probe.at("sequential-create")
         sequential = probe.message(prepare(encounter=sequential_source))
         probe.require(bool(sequential.get("name")))
