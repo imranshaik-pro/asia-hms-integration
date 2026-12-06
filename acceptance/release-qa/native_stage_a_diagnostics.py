@@ -1,14 +1,18 @@
 """Bounded diagnostic records. These are never native acceptance markers."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
+from traceback import walk_tb
+from unittest.mock import patch
 
 
 EXCEPTIONS = {
     "AssertionError", "AttributeError", "DoesNotExistError", "DuplicateEntryError",
     "LinkExistsError", "LinkValidationError", "MandatoryError", "PermissionError",
     "QueryDeadlockError", "QueryTimeoutError", "RuntimeError", "TimestampMismatchError",
-    "TypeError", "ValidationError", "ValueError",
+    "TypeError", "ValidationError", "ValueError", "OperationalError", "InternalError",
+    "IntegrityError", "DatabaseError", "ProgrammingError", "InterfaceError",
 }
 CLASSIFICATION = {
     "DoesNotExistError": "source-or-fixture",
@@ -34,13 +38,15 @@ CHECKPOINTS = {
     "consultation": frozenset("""
         setup source tariff role grants native-permissions baseline configuration
         wrong-company generic-insert origin-disable origin-denial rollback origin-enable
+        sequential-create sequential-replay sequential-readback concurrent-baseline
         concurrent-dispatch concurrent-first concurrent-second concurrent-ownership replay
         invoice-readback invoice-line origin-readback neutrality submit unsafe-edit revocation
         revoked-request final-state cleanup
     """.split()),
     "registration": frozenset("""
         setup schema role actor patient-fixtures grants baseline configuration exact distinct
-        review concurrent-dispatch concurrent-first concurrent-second forged-insert wrong-clinic
+        review shared-attribute-review sequential-create sequential-replay concurrent-baseline
+        concurrent-dispatch concurrent-first concurrent-second forged-insert wrong-clinic
         persistence patient-count decision-count review-state revocation revoked-request final-state cleanup
     """.split()),
 }
@@ -65,8 +71,126 @@ def response_detail(result):
         # Only recognize a complete reviewed message, never return any substring.
         _, separator, message = raw.rpartition(": ")
         reason = REASONS.get(message if separator else raw, reason)
-    return {"httpStatus": status, "nativeException": kind, "reason": reason,
-            "messageIsObject": type(payload.get("message")) is dict}
+    detail = {"httpStatus": status, "nativeException": kind, "reason": reason,
+              "messageIsObject": type(payload.get("message")) is dict}
+    message = payload.get("message")
+    if type(message) is dict and ("action" in message or "reason" in message):
+        action, code = message.get("action"), message.get("reason")
+        detail["decisionAction"] = action if type(action) is str and action in {
+            "existing", "review", "new",
+        } else "unclassified"
+        detail["decisionReason"] = code if type(code) is str and code in {
+            "confirmed-internal-id", "possible-duplicate", "no-matching-candidate",
+            "incomplete-identity", "inconsistent-candidates", "internal-id-conflict",
+        } else "unclassified"
+    return detail
+
+
+# Trace only exact source functions, not exception text, locals, SQL or request data.
+# These labels describe the frames observed, not proof of transaction safety.
+NATIVE_PHASES = {
+    ("registration_preparation_api", "prepare_identity"): "registration-entry",
+    ("registration_preparation_api", "can_register"): "actor-lock",
+    ("registration_preparation_api", "_grants"): "scope-lock",
+    ("native_initial_release", "prepare_registration"): "registration-transaction",
+    ("initial_release_stores", "check_request"): "decision-lock",
+    ("initial_release_stores", "record_decision"): "decision-write",
+    ("initial_release_stores", "_insert"): "document-write",
+    ("initial_release_stores", "_current"): "current-read",
+    ("consultation_preparation_api", "prepare_draft"): "consultation-entry",
+    ("consultation_preparation_api", "can_prepare"): "actor-lock",
+    ("consultation_preparation_api", "_grant"): "scope-lock",
+    ("consultation_preparation_api", "lock_customer_scope"): "customer-lock",
+    ("consultation_preparation_api", "read_approved_tariff"): "tariff-read",
+    ("native_initial_release", "prepare_native_consultation"): "consultation-transaction",
+    ("native_initial_release", "savepoint"): "savepoint-or-rollback",
+    ("native_initial_release", "lock_encounter"): "encounter-lock",
+    ("native_initial_release", "read_owned_draft"): "origin-or-invoice-read",
+    ("native_initial_release", "insert_draft"): "invoice-write",
+    ("initial_release_stores", "insert_origin"): "origin-write",
+    ("initial_release_stores", "record_preparation"): "audit-read",
+    ("consultation_draft_service", "prepare_consultation_draft"): "consultation-orchestration",
+}
+FRAMEWORK_PHASES = {
+    ("frappe.app", "application"): "native-request",
+    ("frappe.app", "sync_database"): "native-request-commit",
+    ("frappe.app", "handle_exception"): "native-exception-handler",
+    ("frappe.database.database", "sql"): "native-sql",
+    ("frappe.database.database", "rollback"): "native-rollback",
+}
+DB_MODULES = {"MySQLdb", "MySQLdb._exceptions", "pymysql.err", "mariadb", "mariadb._mariadb"}
+
+
+def native_failure_detail(error):
+    chain = []
+    seen = set()
+    while error is not None and id(error) not in seen and len(chain) < 6:
+        seen.add(id(error))
+        detail = {"exception": exception_name(type(error).__name__), "phases": []}
+        if type(error).__module__ in DB_MODULES and error.args:
+            code = error.args[0]
+            if type(code) is int and 1000 <= code <= 9999:
+                detail["mariaDbCode"] = code
+        for frame, line in walk_tb(error.__traceback__):
+            module = frame.f_globals.get("__name__", "")
+            prefix = "asia_hms_integration."
+            if type(module) is str and module.startswith(prefix):
+                key = (module[len(prefix):], frame.f_code.co_name)
+                if key in NATIVE_PHASES:
+                    detail["phases"].append({"phase": NATIVE_PHASES[key], "line": line})
+            elif type(module) is str and (module, frame.f_code.co_name) in FRAMEWORK_PHASES:
+                detail["phases"].append({"phase": FRAMEWORK_PHASES[(module, frame.f_code.co_name)], "line": line})
+        detail["phases"] = detail["phases"][-12:]
+        chain.append(detail)
+        error = error.__cause__ if error.__cause__ is not None else error.__context__
+    return chain
+
+
+@contextmanager
+def observe_native_requests(app, probe, rpc):
+    """Observe only requests in this probe; delegate unchanged to native handlers.
+
+    The request label is context-local, including the concurrent workers. This
+    harness never retries, changes responses, or intercepts application writes.
+    """
+    active = ContextVar("stage_a_native_request", default=None)
+    original = app.handle_exception
+
+    def report(boundary, error):
+        phase = active.get()
+        if phase is not None:
+            print("Stage A native exception diagnostic: " + json.dumps({
+                "scenario": probe.scenario, "checkpoint": phase, "boundary": boundary,
+                "chain": native_failure_detail(error),
+            }, sort_keys=True), flush=True)
+
+    def handle(error):
+        report("frappe-handle-exception", error)
+        try:
+            return original(error)
+        except Exception as handler_error:
+            report("frappe-exception-handler-failed", handler_error)
+            raise
+
+    def invoke(*args, diagnostic_phase=None, **kwargs):
+        phase = diagnostic_phase if diagnostic_phase is not None else probe.phase
+        if phase not in CHECKPOINTS[probe.scenario]:
+            raise ValueError("Unreviewed request checkpoint.")
+        token = active.set(phase)
+        try:
+            result = rpc(*args, **kwargs)
+            print("Stage A native response diagnostic: " + json.dumps({
+                "scenario": probe.scenario, "checkpoint": phase, **response_detail(result),
+            }, sort_keys=True), flush=True)
+            return result
+        except Exception as error:
+            report("rpc-raised", error)
+            raise
+        finally:
+            active.reset(token)
+
+    with patch.object(app, "handle_exception", handle):
+        yield invoke
 
 
 class RequiredResponseError(AssertionError):

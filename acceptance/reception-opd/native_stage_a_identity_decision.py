@@ -4,21 +4,26 @@ import os
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
+from threading import Barrier
 
 import frappe
+import frappe.app
 from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
 
-from native_stage_a_diagnostics import Probe
+from native_stage_a_diagnostics import Probe, observe_native_requests
 
 ROLE = "ASIA Registration Reviewer"
 DECISION = "ASIA Registration Decision"
 METHOD = "asia_hms_integration.registration_preparation_api.prepare_identity"
+SEQUENTIAL_UNMATCHED = ("ASIA CI Sequential Unmatched", "1990-05-06", "+15555550102")
+CONCURRENT_UNMATCHED = ("ASIA CI Concurrent Unmatched", "1992-07-08", "+15555550103")
 
 
 def run(site, fixtures, site_connection, insert, actor, rpc, required_message):
     with Probe("registration").collect() as probe:
-        run_probe(probe, site, fixtures, site_connection, insert, actor, rpc)
+        with observe_native_requests(frappe.app, probe, rpc) as observed_rpc:
+            run_probe(probe, site, fixtures, site_connection, insert, actor, observed_rpc)
 
 
 def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
@@ -71,9 +76,10 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
         probe.at("configuration")
         update_site_config("asia_registration_preparation", {"clinic": fixtures.clinic, "signing_key": secrets.token_hex(32)})
 
-    def invoke(request_id, name=patient.patient_name, clinic=fixtures.clinic, **payload):
-        return rpc(site, METHOD, auth, clinic=clinic, request_id=request_id, name=name, birth_date=birth,
-                   phone=phone, **payload)
+    def invoke(request_id, name=patient.patient_name, clinic=fixtures.clinic,
+               birth_date=birth, contact=phone, **payload):
+        return rpc(site, METHOD, auth, clinic=clinic, request_id=request_id, name=name, birth_date=birth_date,
+                   phone=contact, **payload)
 
     try:
         exact_id, review_id, new_id = [uuid4().hex for _ in range(3)]
@@ -94,9 +100,33 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
         review = probe.message(invoke(review_id))
         probe.require(review == {"action": "review", "reason": "possible-duplicate", "patient_id": None},
                       patientIdPresent=review.get("patient_id") is not None)
+        shared_id, sequential_id = uuid4().hex, uuid4().hex
+        probe.at("shared-attribute-review")
+        shared = probe.message(invoke(shared_id, "ASIA CI Different Name Shared Attributes"))
+        probe.require(shared == {"action": "review", "reason": "possible-duplicate", "patient_id": None})
+        expected_new = {"action": "new", "reason": "no-matching-candidate", "patient_id": None}
+        probe.at("sequential-create")
+        def unmatched(request_id, values, **kwargs):
+            name, birth_date, contact = values
+            return invoke(request_id, name, birth_date=birth_date, contact=contact, **kwargs)
+
+        sequential = probe.message(unmatched(sequential_id, SEQUENTIAL_UNMATCHED))
+        probe.require(sequential == expected_new)
+        probe.at("sequential-replay")
+        probe.require(probe.message(unmatched(sequential_id, SEQUENTIAL_UNMATCHED)) == sequential)
+        probe.at("concurrent-baseline")
+        with site_connection(site):
+            probe.require(frappe.db.count(DECISION, {"actor": reviewer}) == 5)
+            probe.require(not frappe.db.exists(DECISION, {"actor": reviewer, "request_id": new_id}))
         probe.at("concurrent-dispatch")
+        barrier = Barrier(2, timeout=15)
+
+        def compete(phase):
+            barrier.wait()
+            return unmatched(new_id, CONCURRENT_UNMATCHED, diagnostic_phase=phase)
+
         with ThreadPoolExecutor(max_workers=2) as workers:
-            outcomes = list(workers.map(lambda _: invoke(new_id, "ASIA CI Unmatched"), range(2)))
+            outcomes = list(workers.map(compete, ("concurrent-first", "concurrent-second")))
         phases = ("concurrent-first", "concurrent-second")
         for phase, outcome in zip(phases, outcomes, strict=True):
             probe.observe(phase, outcome)
@@ -120,12 +150,21 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
             probe.require(count == initial_count, expected=initial_count, actual=count)
             probe.at("decision-count")
             count = frappe.db.count(DECISION, {"actor": reviewer})
-            probe.require(count == 4, expected=4, actual=count)
+            probe.require(count == 6, expected=6, actual=count)
             probe.at("review-state")
-            receipt = frappe.db.get_value(DECISION, {"actor": reviewer, "request_id": review_id},
-                                          ["review_state", "patient", "reason_code"], as_dict=True)
-            probe.require(bool(receipt and receipt.review_state == "Pending" and not receipt.patient))
-            probe.require(receipt.reason_code == "possible-duplicate")
+            for request_id in (review_id, shared_id):
+                receipt = frappe.db.get_value(DECISION, {"actor": reviewer, "request_id": request_id},
+                                              ["decision", "review_state", "patient", "reason_code"], as_dict=True)
+                probe.require(bool(receipt and receipt.decision == "review"
+                                   and receipt.review_state == "Pending" and not receipt.patient
+                                   and receipt.reason_code == "possible-duplicate"))
+            for request_id in (sequential_id, new_id):
+                probe.require(frappe.db.count(DECISION, {"actor": reviewer, "request_id": request_id}) == 1)
+                decision = frappe.db.get_value(DECISION, {"actor": reviewer, "request_id": request_id},
+                                               ["decision", "reason_code", "patient", "review_state"], as_dict=True)
+                probe.require(bool(decision and decision.decision == "new"
+                                   and decision.reason_code == "no-matching-candidate"
+                                   and not decision.patient and decision.review_state == "Not Required"))
             probe.at("revocation")
             user = frappe.get_doc("User", reviewer)
             user.set("roles", [entry for entry in user.roles if entry.role != ROLE])
@@ -136,7 +175,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
         probe.at("final-state")
         with site_connection(site):
             count = frappe.db.count(DECISION, {"actor": reviewer})
-            probe.require(count == 4, expected=4, actual=count)
+            probe.require(count == 6, expected=6, actual=count)
             count = frappe.db.count("Patient")
             probe.require(count == initial_count, expected=initial_count, actual=count)
         print("PASS partial REG-02: authenticated exact, review, unmatched replay, scope and revocation.", flush=True)

@@ -2,19 +2,22 @@
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 import os
+from threading import Barrier
 
 import frappe
+import frappe.app
 from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
 
 from asia_hms_integration.consultation_preparation_api import ROLE
 from asia_hms_integration.initial_release_stores import ORIGIN
-from native_stage_a_diagnostics import Probe
+from native_stage_a_diagnostics import Probe, observe_native_requests
 
 
 def run(site, fixtures, site_connection, insert, actor, rpc, message, inventory):
     with Probe("consultation").collect() as probe:
-        run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, inventory)
+        with observe_native_requests(frappe.app, probe, rpc) as observed_rpc:
+            run_probe(probe, site, fixtures, site_connection, insert, actor, observed_rpc, inventory)
 
 
 def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, inventory):
@@ -47,6 +50,13 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.at("source")
         handoff = frappe.get_doc("ASIA Rx Handoff", fixtures.handoffs["creation"][0])
         source = frappe.get_doc("Patient Encounter", handoff.source_encounter)
+        sequential_handoff = frappe.get_doc("ASIA Rx Handoff", fixtures.handoffs["denial"][0])
+        sequential_source = frappe.get_doc("Patient Encounter", sequential_handoff.source_encounter)
+        probe.require(sequential_source.name != source.name and sequential_source.docstatus == 1
+                      and sequential_source.company == source.company
+                      and sequential_source.patient == source.patient and not sequential_source.get("inpatient_record"))
+        probe.require(all(not frappe.db.exists(ORIGIN, {"encounter": doc.name})
+                          for doc in (source, sequential_source)))
         patient = frappe.get_doc("Patient", source.patient)
         company = frappe.get_doc("Company", fixtures.clinic)
         probe.require(source.docstatus == 1 and source.company == company.name and not source.get("inpatient_record"))
@@ -68,7 +78,8 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.at("grants")
         probe.require(bool(patient.customer and company.default_receivable_account))
         for doctype, value in (("Company", company.name), ("Patient", patient.name),
-                               ("Patient Encounter", source.name), ("Customer", patient.customer),
+                               ("Patient Encounter", source.name), ("Patient Encounter", sequential_source.name),
+                               ("Customer", patient.customer),
                                ("Account", company.default_receivable_account), ("Item", item.name)):
             insert("User Permission", user=preparer, allow=doctype, for_value=value,
                    apply_to_all_doctypes=0, applicable_for=doctype)
@@ -85,9 +96,32 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             "rate": "250", "revision": "synthetic-1",
         })
 
-    def prepare(company_id=company.name):
+    def prepare(company_id=company.name, encounter=source, **kwargs):
         return rpc(site, "asia_hms_integration.consultation_preparation_api.prepare_draft", auth,
-                   encounter_id=source.name, patient_id=patient.name, company=company_id)
+                   encounter_id=encounter.name, patient_id=patient.name, company=company_id, **kwargs)
+
+    def check_draft(name, encounter, *, detailed=False):
+        invoice = frappe.get_doc("Sales Invoice", name)
+        probe.require(invoice.owner == preparer)
+        probe.require(invoice.docstatus == 0, expected=0, actual=invoice.docstatus)
+        probe.require(invoice.update_stock == 0, expected=0, actual=invoice.update_stock)
+        probe.require((invoice.company, invoice.customer) == (company.name, patient.customer))
+        if detailed:
+            probe.at("invoice-line")
+        probe.require(len(invoice.items) == 1, expected=1, actual=len(invoice.items))
+        line = invoice.items[0]
+        probe.require((line.item_code, line.reference_dt, line.reference_dn, Decimal(str(line.rate))) == (
+            item.name, "Patient Encounter", encounter.name, Decimal("250"),
+        ))
+        if detailed:
+            probe.at("origin-readback")
+        count = frappe.db.count(ORIGIN, {"encounter": encounter.name, "sales_invoice": name, "owner": preparer})
+        probe.require(count == 1, expected=1, actual=count)
+        probe.require(frappe.db.count("Sales Invoice Item", {"parent": name}) == 1)
+        if detailed:
+            probe.at("neutrality")
+        probe.require(inventory() == ledger_before)
+        return invoice
 
     try:
         probe.at("wrong-company")
@@ -112,9 +146,29 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             probe.at("origin-enable")
             update_permission_property(ORIGIN, ROLE, 0, "create", value=1)
             frappe.db.commit()
+        probe.at("sequential-create")
+        sequential = probe.message(prepare(encounter=sequential_source))
+        probe.require(bool(sequential.get("name")))
+        probe.at("sequential-replay")
+        probe.require(probe.message(prepare(encounter=sequential_source)) == sequential)
+        probe.at("sequential-readback")
+        with site_connection(site):
+            check_draft(sequential["name"], sequential_source)
+            probe.require(tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN))
+                          == tuple(n + 1 for n in before))
+            probe.at("concurrent-baseline")
+            probe.require(not frappe.db.exists(ORIGIN, {"encounter": source.name}))
+            contention_state = state()
+            probe.baseline = contention_state
         probe.at("concurrent-dispatch")
+        barrier = Barrier(2, timeout=15)
+
+        def compete(phase):
+            barrier.wait()
+            return prepare(diagnostic_phase=phase)
+
         with ThreadPoolExecutor(max_workers=2) as workers:
-            responses = list(workers.map(lambda _: prepare(), range(2)))
+            responses = list(workers.map(compete, ("concurrent-first", "concurrent-second")))
         phases = ("concurrent-first", "concurrent-second")
         for phase, response in zip(phases, responses, strict=True):
             probe.observe(phase, response)
@@ -124,28 +178,21 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             results.append(probe.message(response))
         probe.at("concurrent-ownership")
         name = results[0].get("name")
-        probe.require(bool(name) and results[1] == results[0])
+        probe.require(bool(name) and name != sequential["name"] and results[1] == results[0])
         probe.at("replay")
         probe.require(results[0] == probe.message(prepare()))
         probe.at("invoice-readback")
         with site_connection(site):
-            invoice = frappe.get_doc("Sales Invoice", name)
-            probe.require(invoice.docstatus == 0, expected=0, actual=invoice.docstatus)
-            probe.require(invoice.update_stock == 0, expected=0, actual=invoice.update_stock)
-            probe.require((invoice.company, invoice.customer) == (company.name, patient.customer))
-            probe.at("invoice-line")
-            probe.require(len(invoice.items) == 1, expected=1, actual=len(invoice.items))
-            line = invoice.items[0]
-            probe.require((line.item_code, line.reference_dt, line.reference_dn, Decimal(str(line.rate))) == (
-                item.name, "Patient Encounter", source.name, Decimal("250"),
-            ))
-            probe.at("origin-readback")
-            count = frappe.db.count(ORIGIN, {"encounter": source.name, "sales_invoice": name, "owner": preparer})
-            probe.require(count == 1, expected=1, actual=count)
-            probe.require(tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN)) == tuple(n + 1 for n in before))
-            probe.at("neutrality")
-            probe.require(inventory() == ledger_before)
+            invoice = check_draft(name, source, detailed=True)
+            probe.require(tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN)) == tuple(n + 2 for n in before))
+            current = state()
+            for key in ("invoice", "invoiceLine", "origin"):
+                probe.require(len(current[key]) == len(contention_state[key]) + 1)
+                probe.require(set(contention_state[key]).issubset(current[key]))
+            for key in ("stock", "gl", "payment", "ledgerSnapshot"):
+                probe.require(current[key] == contention_state[key])
             payload = frappe.as_json(invoice.as_dict())
+            denial_baseline = current
         probe.at("submit")
         probe.deny(rpc(site, "frappe.client.submit", auth, doc=payload))
         probe.at("unsafe-edit")
@@ -153,16 +200,21 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
                  fieldname="update_stock", value=1))
         probe.at("revocation")
         with site_connection(site):
+            probe.compare(denial_baseline, state())
             user = frappe.get_doc("User", preparer)
             user.set("roles", [entry for entry in user.roles if entry.role != ROLE])
             user.save()
             frappe.db.commit()
+            # Role revocation is an intentional administrative write and can
+            # itself generate audit records. Snapshot after it, before denial.
+            revoked_baseline = state()
         probe.at("revoked-request")
         probe.deny(prepare())
         probe.at("final-state")
         with site_connection(site):
             probe.require(tuple(frappe.db.get_value("Sales Invoice", name, ["docstatus", "update_stock"])) == (0, 0))
-            probe.require(tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN)) == tuple(n + 1 for n in before))
+            probe.require(tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN)) == tuple(n + 2 for n in before))
+            probe.compare(revoked_baseline, state())
             probe.require(inventory() == ledger_before)
         print("PASS partial consultation: authenticated draft, ownership, replay, denial and ledger checks.", flush=True)
     finally:
