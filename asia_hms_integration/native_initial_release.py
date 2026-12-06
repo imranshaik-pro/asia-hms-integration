@@ -4,7 +4,7 @@ These functions are internal. The caller supplies reviewed scope, persistence
 and lifecycle adapters. There are no whitelisted methods or installed hooks.
 """
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
@@ -16,19 +16,74 @@ from asia_hms_integration.patient_identity_resolution import Identity, PatientCa
 from asia_hms_integration.scoped_appointment_workflow import change_appointment
 
 
+class PreparationRecovery:
+    """Own one read-only-before-write POST attempt and at most one fresh replay."""
+
+    def __init__(self, frappe, endpoint):
+        self.frappe = frappe
+        self.conflict = None
+        request = getattr(frappe, "request", None)
+        self.enabled = (
+            request is not None and request.method == "POST"
+            and request.path in (f"/api/method/{endpoint}", f"/api/v1/method/{endpoint}")
+            and self.can_rollback()
+        )
+
+    def can_rollback(self):
+        db = self.frappe.db
+        return (db.db_type == "mariadb" and db.transaction_writes == 0
+                and not db._disable_transaction_control)
+
+    @contextmanager
+    def ownership_read(self):
+        if not self.enabled:
+            yield
+            return
+        try:
+            yield
+        except self.frappe.QueryDeadlockError as error:
+            cause = error.__cause__
+            if self.can_rollback() and cause is not None and cause.args[:1] == (1020,):
+                self.conflict = error
+            raise
+
+    def run(self, prepare):
+        for attempt in range(2):
+            self.conflict = None
+            try:
+                return prepare()
+            except Exception as error:
+                if error is not self.conflict:
+                    raise
+                rolled_back = False
+                try:
+                    # Frappe rolls back and begins a new transaction. A savepoint
+                    # cannot discard the former snapshot and may already be gone.
+                    self.frappe.db.rollback()
+                    rolled_back = True
+                except Exception:
+                    error.add_note("ASIA preparation: full rollback failed; replay suppressed.")
+                if attempt or not rolled_back:
+                    raise
+
+
 @contextmanager
-def savepoint(frappe):
+def savepoint(frappe, recovery=None):
     """Roll back this operation without committing the surrounding request."""
     name = "asia_stage_a_" + uuid4().hex
     frappe.db.savepoint(name)
     try:
         yield
-    except Exception:
-        frappe.db.rollback(save_point=name)
+    except Exception as error:
+        if recovery is None or error is not recovery.conflict:
+            try:
+                frappe.db.rollback(save_point=name)
+            except Exception:
+                error.add_note("ASIA preparation: savepoint rollback failed.")
         raise
 
 
-def prepare_registration(frappe, scope, intake, *, clinic, identity, request_id, confirmed_internal_id=None):
+def prepare_registration(frappe, scope, intake, *, clinic, identity, request_id, confirmed_internal_id=None, recovery=None):
     """Read native Patient documents and persist a restricted preparation decision.
 
     Intake owns the immutable request record and review queue. Its write must
@@ -40,14 +95,15 @@ def prepare_registration(frappe, scope, intake, *, clinic, identity, request_id,
             or not isinstance(request_id, str) or len(request_id) != 32
             or any(character not in "0123456789abcdef" for character in request_id)):
         raise PermissionError("Registration preparation denied.")
-    with savepoint(frappe):
+    with savepoint(frappe, recovery):
         if not scope.can_register(actor, clinic):
             raise PermissionError("Registration preparation denied.")
         company = frappe.get_doc("Company", clinic, for_update=True)
         company.check_permission("read")
         if not scope.can_register(actor, clinic):
             raise PermissionError("Registration preparation denied.")
-        intake.check_request(actor, clinic, request_id, identity, confirmed_internal_id)
+        with recovery.ownership_read() if recovery is not None else nullcontext():
+            intake.check_request(actor, clinic, request_id, identity, confirmed_internal_id)
         previous = intake.read_decision(actor, clinic, request_id)
         if previous is not None:
             if previous.patient_id and (
@@ -201,13 +257,14 @@ def transition_appointment(frappe, policy, **request):
 class ConsultationOperations:
     """ERPNext invoice adapter with native validation and no submission method."""
 
-    def __init__(self, frappe, persistence):
+    def __init__(self, frappe, persistence, recovery=None):
         self.frappe = frappe
+        self.recovery = recovery
         self.persistence = persistence
         self.origins = ConsultationOrigins(frappe)
 
     def transaction(self):
-        return savepoint(self.frappe)
+        return savepoint(self.frappe, self.recovery)
 
     def can_prepare(self, actor, company):
         return self.persistence.can_prepare(actor, company)
@@ -228,7 +285,8 @@ class ConsultationOperations:
         return self.persistence.lock_customer_scope(patient_id)
 
     def read_owned_draft(self, encounter_id):
-        owned = self.origins.read_owned_draft(encounter_id)
+        with self.recovery.ownership_read() if self.recovery is not None else nullcontext():
+            owned = self.origins.read_owned_draft(encounter_id)
         if owned is None:
             return None
         invoice = self.frappe.get_doc("Sales Invoice", owned.name, for_update=True)
@@ -280,12 +338,12 @@ class ConsultationOperations:
         self.origins.record_preparation(actor, encounter, name, company)
 
 
-def prepare_native_consultation(frappe, persistence, *, encounter_id, patient_id, company):
+def prepare_native_consultation(frappe, persistence, *, encounter_id, patient_id, company, recovery=None):
     """Require a native draft lifecycle guard before creating any Sales Invoice."""
     actor = frappe.session.user
     if not actor or actor in {"Guest", "Administrator"} or not persistence.draft_guard_verified():
         raise PermissionError("Consultation draft routing is unavailable.")
     return prepare_consultation_draft(
-        ConsultationOperations(frappe, persistence), actor=actor, encounter_id=encounter_id,
+        ConsultationOperations(frappe, persistence, recovery), actor=actor, encounter_id=encounter_id,
         patient_id=patient_id, company=company,
     )

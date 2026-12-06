@@ -6,7 +6,7 @@ import frappe
 from frappe.utils import now_datetime
 
 from asia_hms_integration.initial_release_stores import RegistrationIntake
-from asia_hms_integration.native_initial_release import prepare_registration
+from asia_hms_integration.native_initial_release import PreparationRecovery, prepare_registration
 from asia_hms_integration.patient_identity_resolution import Identity
 
 
@@ -64,11 +64,13 @@ def prepare_identity(clinic, request_id, name, birth_date=None, phone=None, conf
         if clinic != config["clinic"]:
             raise PermissionError
         identity = Identity(name, birth, phone)
-        decision = prepare_registration(
+        recovery = PreparationRecovery(frappe, f"{__name__}.prepare_identity")
+        decision = recovery.run(lambda: prepare_registration(
             frappe, RegistrationScope(config["clinic"]),
             RegistrationIntake(frappe, bytes.fromhex(config["signing_key"]), now_datetime),
             clinic=clinic, identity=identity, request_id=request_id, confirmed_internal_id=confirmed_internal_id,
-        )
+            recovery=recovery,
+        ))
     except PermissionError:
         raise frappe.PermissionError("Registration preparation denied.") from None
     except (TypeError, ValueError):

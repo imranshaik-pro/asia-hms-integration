@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import frappe
 
 from asia_hms_integration.initial_release_stores import ORIGIN
-from asia_hms_integration.native_initial_release import prepare_native_consultation
+from asia_hms_integration.native_initial_release import PreparationRecovery, prepare_native_consultation
 
 
 ROLE = "ASIA Consultation Draft Preparer"
@@ -82,8 +82,11 @@ def prepare_draft(encounter_id, patient_id, company):
     if not all(isinstance(value, str) and value.strip() for value in (encounter_id, patient_id, company)):
         raise frappe.ValidationError("Invalid consultation input.")
     try:
-        name = prepare_native_consultation(frappe, ConsultationPolicy(config, company), encounter_id=encounter_id,
-                                           patient_id=patient_id, company=company)
+        recovery = PreparationRecovery(frappe, f"{__name__}.prepare_draft")
+        name = recovery.run(lambda: prepare_native_consultation(
+            frappe, ConsultationPolicy(config, company), encounter_id=encounter_id,
+            patient_id=patient_id, company=company, recovery=recovery,
+        ))
     except PermissionError:
         raise frappe.PermissionError("Consultation preparation denied.") from None
     except (ValueError, InvalidOperation):
