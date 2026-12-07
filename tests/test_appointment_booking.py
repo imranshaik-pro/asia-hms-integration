@@ -54,3 +54,21 @@ class NativeBookingTests(TestCase):
             transition.assert_not_called()
             result = self.booking.book_appointment("clinic", "patient", "doctor", "unit", "2026-12-10T09:00")
             self.assertEqual(result["end"], "2026-12-10T09:15:00+00:00")
+
+    def test_change_routes_only_move_or_check_in(self):
+        with patch.object(self.booking, "_policy") as policy, patch.object(
+            self.booking, "_window", return_value=("start", "end"),
+        ) as window, patch.object(self.booking, "_apply") as apply:
+            self.booking.change_booking("clinic", "appointment", "reschedule", "tomorrow")
+            apply.assert_called_once_with(policy.return_value, action="reschedule", name="appointment",
+                                          window=("start", "end"))
+            window.assert_called_once_with(policy.return_value, "tomorrow")
+            apply.reset_mock()
+            self.booking.change_booking("clinic", "appointment", "check-in")
+            apply.assert_called_once_with(policy.return_value, action="check-in", name="appointment")
+            apply.reset_mock()
+            with self.assertRaises(PermissionError):
+                self.booking.change_booking("clinic", "appointment", "cancel")
+            with self.assertRaises(ValueError):
+                self.booking.change_booking("clinic", "appointment", "check-in", "tomorrow")
+            apply.assert_not_called()

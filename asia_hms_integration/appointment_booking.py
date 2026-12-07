@@ -1,4 +1,4 @@
-"""Capacity-one appointment booking for the isolated native acceptance site."""
+"""Scoped appointment operations for the isolated native acceptance site."""
 
 import os
 from dataclasses import asdict
@@ -61,7 +61,16 @@ class BookingPolicy:
                            ("Healthcare Service Unit", service_unit)):
             frappe.get_doc(kind, name, for_update=True).check_permission("read")
         unit = frappe.get_doc("Healthcare Service Unit", service_unit, for_update=True)
-        return unit.company == clinic and not unit.is_group and not unit.inpatient_occupancy
+        unit_type = frappe.db.get_value(
+            "Healthcare Service Unit Type", unit.service_unit_type,
+            ["allow_appointments", "inpatient_occupancy", "overlap_appointments"],
+            as_dict=True, for_update=True,
+        )
+        return bool(
+            unit.company == clinic and not unit.is_group and not unit.inpatient_occupancy
+            and unit_type and unit_type.allow_appointments and not unit_type.inpatient_occupancy
+            and not unit_type.overlap_appointments
+        )
 
     @staticmethod
     def site_timezone():
@@ -74,13 +83,30 @@ class BookingPolicy:
             raise ValueError("Unsupported appointment duration.")
         return kind.name
 
-    def slot_available(self, appointment, *, exclude):
-        return appointment.start.replace(tzinfo=None) >= now_datetime() and not any(
+    @staticmethod
+    def _side_effects_disabled():
+        return not any(
             frappe.db.get_single_value("Healthcare Settings", name) for name in (
                 "show_payment_popup", "send_appointment_confirmation", "send_appointment_reminder",
-                "default_google_calendar",
+                "default_google_calendar", "enable_free_follow_ups",
             )
         )
+
+    def slot_available(self, appointment, *, exclude):
+        return appointment.start.replace(tzinfo=None) >= now_datetime() and self._side_effects_disabled()
+
+    def can_check_in(self, appointment):
+        current = now_datetime().replace(tzinfo=self.site_timezone())
+        return (
+            current.date() == appointment.start.date()
+            and appointment.start - timedelta(minutes=15) <= current < appointment.end
+            and self._side_effects_disabled()
+        )
+
+    def has_dependencies(self, document):
+        if document.owner != frappe.session.user:
+            raise PermissionError("Appointment transition denied.")
+        return not self._side_effects_disabled()
 
     @staticmethod
     def schedule_fields(proposed):
@@ -99,28 +125,44 @@ class BookingPolicy:
         saved = frappe.get_doc("Patient Appointment", appointment.name, for_update=True)
         if saved.owner != actor or saved.docstatus != 0:
             raise ValueError("Appointment audit ownership does not match.")
-        saved.add_comment("Info", "Scoped appointment booked.")
+        comments = {
+            "book": "Scoped appointment booked.",
+            "reschedule": "Scoped appointment rescheduled.",
+            "check-in": "Scoped appointment checked in.",
+        }
+        saved.add_comment("Info", comments[action])
 
 
-@frappe.whitelist(methods=["POST"])
-def book_appointment(clinic, patient, practitioner, service_unit, start):
+def _policy(clinic):
     config = frappe.conf.get("asia_disposable_appointment_booking")
     if not isinstance(config, dict) or config.get("clinic") != clinic:
         raise frappe.PermissionError("Scoped appointment booking is disabled.")
     policy = BookingPolicy(config)
     if not policy.route_containment_verified():
         raise frappe.PermissionError("Scoped appointment booking is disabled.")
+    return policy
+
+
+def _text(value):
+    return type(value) is str and bool(value.strip()) and len(value) <= 140
+
+
+def _window(policy, start):
+    if not _text(start):
+        raise frappe.ValidationError("Appointment time is required.")
     try:
-        if any(type(value) is not str or not value or len(value) > 140
-               for value in (clinic, patient, practitioner, service_unit, start)):
-            raise ValueError
         local_start = datetime.fromisoformat(start)
-        if local_start.tzinfo is not None or local_start.second or local_start.microsecond:
-            raise ValueError
-        local_start = local_start.replace(tzinfo=policy.site_timezone())
-        booking = Appointment(clinic, patient, practitioner, service_unit, local_start,
-                              local_start + timedelta(minutes=15))
-        booked = transition_appointment(frappe, policy, action="book", booking=booking)
+    except ValueError:
+        raise frappe.ValidationError("Appointment time is invalid.") from None
+    if local_start.tzinfo is not None or local_start.second or local_start.microsecond:
+        raise frappe.ValidationError("Appointment time is invalid.")
+    local_start = local_start.replace(tzinfo=policy.site_timezone())
+    return local_start, local_start + timedelta(minutes=15)
+
+
+def _apply(policy, **request):
+    try:
+        booked = transition_appointment(frappe, policy, **request)
     except (PermissionError, frappe.DoesNotExistError):
         raise frappe.PermissionError("Appointment booking denied.") from None
     except ValueError:
@@ -129,3 +171,26 @@ def book_appointment(clinic, patient, practitioner, service_unit, start):
     result["start"] = booked.start.isoformat()
     result["end"] = booked.end.isoformat()
     return result
+
+
+
+@frappe.whitelist(methods=["POST"])
+def book_appointment(clinic, patient, practitioner, service_unit, start):
+    policy = _policy(clinic)
+    if not all(_text(value) for value in (clinic, patient, practitioner, service_unit)):
+        raise frappe.ValidationError("Appointment booking rejected.")
+    window = _window(policy, start)
+    booking = Appointment(clinic, patient, practitioner, service_unit, *window)
+    return _apply(policy, action="book", booking=booking)
+
+
+@frappe.whitelist(methods=["POST"])
+def change_booking(clinic, appointment, action, start=None):
+    policy = _policy(clinic)
+    if not _text(appointment) or action not in ("reschedule", "check-in"):
+        raise frappe.PermissionError("Appointment action is unavailable.")
+    if action == "reschedule":
+        return _apply(policy, action=action, name=appointment, window=_window(policy, start))
+    if start is not None:
+        raise frappe.ValidationError("Check-in cannot move an appointment.")
+    return _apply(policy, action=action, name=appointment)

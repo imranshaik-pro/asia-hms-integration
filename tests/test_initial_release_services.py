@@ -149,6 +149,15 @@ class AppointmentTests(unittest.TestCase):
             self.apply("check-in", name=booking.name)
         self.assertEqual(self.store.appointments[booking.name], booking)
 
+    def test_linked_reschedule_and_check_in_preserve_original(self):
+        booking = self.apply("book", booking=self.slot)
+        self.store.dependencies.add(booking.name)
+        with self.assertRaises(ValueError):
+            self.apply("reschedule", name=booking.name, window=(booking.end, booking.end + timedelta(minutes=15)))
+        with self.assertRaises(ValueError):
+            self.apply("check-in", name=booking.name)
+        self.assertEqual(self.store.appointments[booking.name], booking)
+
     def test_conflicting_reschedule_preserves_original(self):
         first = self.apply("book", booking=self.slot)
         second = self.apply("book", booking=replace(self.slot, patient="two", start=first.end,

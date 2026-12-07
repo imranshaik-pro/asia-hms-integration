@@ -68,6 +68,8 @@ def change_appointment(store, *, actor, action, name=None, booking=None, window=
         else:
             if proposed.status not in {"Scheduled", "Open", "Confirmed"}:
                 raise ValueError("Appointment state requires separate review.")
+            if action in ("reschedule", "check-in") and store.has_dependencies(previous):
+                raise ValueError("Linked appointments require separate review.")
             if action == "reschedule":
                 proposed = replace(proposed, start=window[0], end=window[1])
             elif action == "check-in":

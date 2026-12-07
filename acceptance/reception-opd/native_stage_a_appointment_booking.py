@@ -2,8 +2,8 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
-from threading import Barrier
+from datetime import datetime, timedelta
+from threading import Barrier, Lock
 from unittest.mock import patch
 
 import frappe
@@ -12,6 +12,7 @@ from frappe.permissions import add_permission, update_permission_property
 from frappe.utils import getdate, nowdate
 
 from asia_hms_integration.appointment_booking import ROLE, BookingPolicy
+from asia_hms_integration.native_initial_release import AppointmentOperations
 
 
 def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
@@ -29,7 +30,8 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
         sex = frappe.db.get_value("Gender", {}, "name")
         patients = [insert("Patient", first_name=f"ASIA CI Booking Patient {i}", sex=sex).name
                     for i in range(2)]
-        unit_type = insert("Healthcare Service Unit Type", service_unit_type="ASIA CI Booking Room")
+        unit_type = insert("Healthcare Service Unit Type", service_unit_type="ASIA CI Booking Room",
+                           allow_appointments=1, inpatient_occupancy=0, overlap_appointments=0)
         root = frappe.db.get_value(unit_kind, {"is_group": 1, "parent_healthcare_service_unit": ["is", "not set"]})
         if not root:
             root = insert(unit_kind, healthcare_service_unit_name="ASIA CI Booking Units",
@@ -42,12 +44,14 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
         for doctype in ("Company", "Patient", "Healthcare Practitioner", unit_kind, "Appointment Type", appointment):
             add_permission(doctype, ROLE, ptype="read")
         update_permission_property(appointment, ROLE, 0, "create", value=1)
-        user, auth = actor("capacity-receptionist", ROLE)
+        update_permission_property(appointment, ROLE, 0, "write", value=1)
+        users, credentials = zip(*(actor(f"capacity-receptionist-{i}", ROLE) for i in range(2)), strict=True)
         _, outsider = actor("capacity-outsider")
-        for doctype, names in (("Company", [clinic]), ("Patient", patients),
-                               ("Healthcare Practitioner", practitioner), (unit_kind, units)):
-            for name in names:
-                insert("User Permission", user=user, allow=doctype, for_value=name, apply_to_all_doctypes=1)
+        for user in users:
+            for doctype, names in (("Company", [clinic]), ("Patient", patients),
+                                   ("Healthcare Practitioner", practitioner), (unit_kind, units)):
+                for name in names:
+                    insert("User Permission", user=user, allow=doctype, for_value=name, apply_to_all_doctypes=1)
         date = getdate(nowdate()) + timedelta(days=1)
         frappe.db.commit()
         update_site_config("asia_contained_appointment_clinic", clinic)
@@ -55,8 +59,8 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
             "clinic": clinic, "practitioners": practitioner, "units": units, "appointment_type": kind.name,
         })
 
-    def book(patient, provider, unit, time="09:00", credentials=auth, company=clinic):
-        return rpc(site, "asia_hms_integration.appointment_booking.book_appointment", credentials,
+    def book(patient, provider, unit, time="09:00", token=None, company=clinic):
+        return rpc(site, "asia_hms_integration.appointment_booking.book_appointment", token or credentials[0],
                    clinic=company, patient=patient, practitioner=provider, service_unit=unit,
                    start=f"{date}T{time}")
 
@@ -73,28 +77,48 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
         before = snapshot()
         barrier = Barrier(2, timeout=15)
 
+        session_ids = set()
+        mutex = Lock()
+        native_lock = AppointmentOperations.lock_schedule
+
+        def record_lock(operations):
+            native_lock(operations)
+            connection_id = frappe.db.sql("SELECT CONNECTION_ID()")[0][0]
+            with mutex:
+                session_ids.add(connection_id)
+
         def compete(i):
             barrier.wait()
-            return book(patients[i], practitioner[i], units[0])
+            return book(patients[i], practitioner[0], units[0], token=credentials[i])
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(compete, (0, 1)))
+        with patch.object(AppointmentOperations, "lock_schedule", record_lock):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(compete, (0, 1)))
+        for response in results:
+            kind_name = response[1].get("exc_type")
+            allowed = {"PermissionError", "ValidationError", "OverlapError", "MandatoryError",
+                       "MaximumCapacityError", "OperationalError", "QueryDeadlockError"}
+            print(f"Stage A appointment contention response: HTTP {response[0]}, "
+                  f"exception={kind_name if kind_name in allowed else 'unreported'}", flush=True)
+        assert len(session_ids) == 2
         assert sorted(response[0] for response in results) == [200, 417]
         winner = next(i for i, response in enumerate(results) if response[0] == 200)
         denial(results[1 - winner], 417, "ValidationError")
         result = message(results[winner], "native capacity-one booking")
+        user, auth = users[winner], credentials[winner]
         with connection(site):
             saved = frappe.get_doc(appointment, result["name"])
             assert (saved.owner, saved.company, saved.patient, saved.practitioner, saved.service_unit,
-                    saved.duration) == (user, clinic, patients[winner], practitioner[winner], units[0], 15)
+                    saved.duration) == (user, clinic, patients[winner], practitioner[0], units[0], 15)
             assert (saved.appointment_date, saved.docstatus, saved.status) == (date, 0, "Scheduled")
             assert frappe.db.exists("Event", saved.event)
         after = snapshot()
         assert after[0] == tuple(count + (i < 3) for i, count in enumerate(before[0]))
         assert after[1] == before[1]
-        denial(book(patients[winner], practitioner[1 - winner], units[1], "09:05"), 417, "ValidationError")
-        denial(book(patients[1 - winner], practitioner[winner], units[1], "09:05"), 417, "ValidationError")
-        denial(book(patients[0], practitioner[0], units[0], credentials=outsider), 403, "PermissionError")
+        denial(book(patients[winner], practitioner[1], units[1], "09:05"), 417, "ValidationError")
+        denial(book(patients[1 - winner], practitioner[0], units[1], "09:05"), 417, "ValidationError")
+        denial(book(patients[1 - winner], practitioner[1], units[0], "09:05"), 417, "ValidationError")
+        denial(book(patients[0], practitioner[0], units[0], token=outsider), 403, "PermissionError")
         denial(book(patients[0], practitioner[0], units[0], company=fixtures.pharmacy), 403, "PermissionError")
         denial(rpc(site, "frappe.client.insert", auth, doc={
             "doctype": appointment, "company": clinic, "patient": patients[0],
@@ -110,15 +134,75 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
         with patch.object(BookingPolicy, "audit", staticmethod(fail_after_audit)):
             denial(book(patients[0], practitioner[0], units[1], "10:00"), 417, "ValidationError")
         assert snapshot() == after
+        def change(action, start=None, *, name=result["name"], token=auth):
+            args = {"clinic": clinic, "appointment": name, "action": action}
+            if start is not None:
+                args["start"] = f"{date}T{start}"
+            return rpc(site, "asia_hms_integration.appointment_booking.change_booking", token, **args)
+
+        def saved_state():
+            with connection(site):
+                current = frappe.get_doc(appointment, result["name"])
+                return current.as_dict(), frappe.get_doc("Event", current.event).as_dict()
+
+        prior = saved_state()
+        denial(change("reschedule", "10:00", token=credentials[1 - winner]), 403, "PermissionError")
+        denial(change("cancel"), 403, "PermissionError")
+        assert saved_state() == prior
+
+        injected = False
+
+        def fail_after_reschedule(*args):
+            nonlocal injected
+            native_audit(*args)
+            injected = True
+            raise frappe.ValidationError("Synthetic appointment reschedule rollback.")
+
+        with patch.object(BookingPolicy, "audit", staticmethod(fail_after_reschedule)):
+            denial(change("reschedule", "10:00"), 417, "ValidationError")
+        assert injected and saved_state() == prior and snapshot() == after
+
+        moved = message(change("reschedule", "10:00"), "atomic appointment reschedule")
+        assert moved["name"] == result["name"] and moved["start"].startswith(f"{date}T10:00:")
+        with connection(site):
+            persisted = frappe.get_doc(appointment, result["name"])
+            assert str(persisted.appointment_datetime).startswith(f"{date} 10:00:")
+            assert str(persisted.appointment_end_datetime).startswith(f"{date} 10:15:")
+            event = frappe.get_doc("Event", persisted.event)
+            assert str(event.starts_on).startswith(f"{date} 10:00:")
+
+        replacement = message(book(patients[winner], practitioner[0], units[0], token=auth),
+                              "reuse released appointment slot")
+        assert replacement["name"] != result["name"]
+        denial(book(patients[winner], practitioner[0], units[0], "10:05"), 417, "ValidationError")
+        denial(change("reschedule", "09:05"), 417, "ValidationError")
+
+        with connection(site):
+            insert("Patient Encounter", patient=patients[winner], practitioner=practitioner[0],
+                   company=clinic, appointment=replacement["name"], appointment_type=kind.name)
+            frappe.db.commit()
+        linked = snapshot()
+        denial(change("reschedule", "11:00", name=replacement["name"]), 417, "ValidationError")
+        assert snapshot() == linked
+
+        with patch("asia_hms_integration.appointment_booking.now_datetime",
+                   return_value=datetime.combine(date, datetime.min.time()).replace(hour=10)):
+            checked = message(change("check-in"), "native appointment check-in")
+        assert checked["status"] == "Checked In"
+        assert saved_state()[0]["status"] == "Checked In"
+        final = snapshot()
+        assert final[0][3:] == linked[0][3:] and final[1] == before[1]
+
         with connection(site):
             account = frappe.get_doc("User", user)
             account.set("roles", [row for row in account.roles if row.role != ROLE])
             account.save()
             frappe.db.commit()
         revoked = snapshot()
-        denial(book(patients[0], practitioner[0], units[1], "10:00"), 403, "PermissionError")
+        denial(book(patients[0], practitioner[0], units[1], "10:00", token=auth), 403, "PermissionError")
+        denial(change("reschedule", "12:00", name=replacement["name"]), 403, "PermissionError")
         assert snapshot() == revoked
-        print("PASS partial APT-01/02 native booking, capacity contention and rollback.", flush=True)
+        print("PASS partial APT-01/02/03: two MariaDB sessions, booking, reschedule, check-in and rollback.", flush=True)
     finally:
         with connection(site):
             update_site_config("asia_disposable_appointment_booking", None)
