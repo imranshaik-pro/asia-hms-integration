@@ -204,6 +204,7 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             update_permission_property("Patient", PILOT_ROLE, 0, "import", value=1)
             add_permission("Data Import", PILOT_ROLE, ptype="read")
             update_permission_property("Data Import", PILOT_ROLE, 0, "write", value=1)
+            update_permission_property("Data Import", PILOT_ROLE, 0, "create", value=1)
             update_permission_property("Data Import", PILOT_ROLE, 0, "if_owner", value=1)
             csv = StringIO()
             rows = writer(csv)
@@ -211,11 +212,17 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             rows.writerow(["ASIA CI Import Boundary Patient", sex, "2001-02-03", "+15555550844"])
             attachment = insert("File", file_name="asia-stage-a-patient-import.csv", is_private=1,
                                 content=csv.getvalue().encode("utf-8"))
-            data_import = insert("Data Import", reference_doctype="Patient",
-                                 import_type="Insert New Records", import_file=attachment.file_url,
-                                 owner=peer, mute_emails=1)
-            assert data_import.payload_count == 1
             frappe.db.commit()
+        # Frappe sets the document owner to the inserting session, overriding an owner
+        # supplied in the payload. Exercise the authenticated actor's native create.
+        status, payload = rpc(site, "frappe.client.insert", peer_auth, doc={
+            "doctype": "Data Import", "reference_doctype": "Patient",
+            "import_type": "Insert New Records", "import_file": attachment.file_url, "mute_emails": 1,
+        })
+        assert status == 200 and isinstance(payload.get("message"), dict)
+        with site_connection(site):
+            data_import = frappe.get_doc("Data Import", payload["message"]["name"])
+            assert data_import.owner == peer and data_import.payload_count == 1
             before_import = state()
         with patch.object(frappe, "in_test", True):
             status, payload = rpc(

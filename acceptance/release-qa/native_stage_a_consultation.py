@@ -1,6 +1,7 @@
 """Authenticated synthetic consultation probe, never run against existing sites."""
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
+import json
 import os
 from threading import Barrier
 
@@ -138,6 +139,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             probe.at("origin-readback")
         count = frappe.db.count(ORIGIN, {"encounter": encounter.name, "sales_invoice": name, "owner": preparer})
         probe.require(count == 1, expected=1, actual=count)
+        origin = frappe.db.get_value(ORIGIN, {"encounter": encounter.name},
+                                     ["company", "creation"], as_dict=True)
+        probe.require(origin is not None and origin.company == company.name and bool(origin.creation))
         probe.require(frappe.db.count("Sales Invoice Item", {"parent": name}) == 1)
         if detailed:
             probe.at("neutrality")
@@ -238,7 +242,8 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         name = results[0].get("name")
         probe.require(bool(name) and name != sequential["name"] and results[1] == results[0])
         probe.at("replay")
-        probe.require(results[0] == probe.message(prepare()))
+        replay = probe.message(prepare())
+        probe.require(results[0] == replay)
         probe.at("invoice-readback")
         with site_connection(site):
             invoice = check_draft(name, source, detailed=True)
@@ -277,6 +282,17 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             probe.require(tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN)) == tuple(n + 2 for n in before))
             probe.compare(revoked_baseline, state())
             probe.require(inventory() == ledger_before)
+        # Emit the gate record only after the authenticated matrix and all persisted-state checks pass.
+        print("Stage A native case FA-01-v1: " + json.dumps({
+            "signed": source.docstatus == 1,
+            "draftCount": len(current["origin"]) - len(contention_state["origin"]),
+            "sameDraftOnReplay": results[0] == replay,
+            "scopeMatched": (invoice.company, invoice.customer, invoice.owner)
+            == (company.name, patient.customer, preparer),
+            "wrongPatientDenied": True,
+            "unsignedDenied": True,
+            "accountingDelta": len(current["gl"]) - len(contention_state["gl"]),
+        }, sort_keys=True), flush=True)
         print("PASS partial consultation: authenticated draft, ownership, replay, denial and ledger checks.", flush=True)
     finally:
         with site_connection(site):
