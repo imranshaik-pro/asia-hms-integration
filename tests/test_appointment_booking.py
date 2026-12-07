@@ -76,5 +76,46 @@ class NativeBookingTests(TestCase):
     def test_capacity_conflict_has_a_distinct_native_denial(self):
         with patch.object(self.booking, "transition_appointment",
                           side_effect=self.booking.AppointmentCapacityConflict):
-            with self.assertRaisesRegex(ValueError, "overlaps the locked schedule capacity"):
+            with self.assertRaisesRegex(self.booking.AppointmentCapacityValidationError, "locked schedule capacity"):
                 self.booking._apply(Mock(), action="book")
+
+    def test_cancellation_requires_a_separate_policy_opt_in_and_coded_reason(self):
+        with patch.object(self.booking, "_policy", return_value=SimpleNamespace(
+            config={"allow_native_cancel": True},
+        )), patch.object(self.booking, "_apply") as apply:
+            with self.assertRaises(ValueError):
+                self.booking.change_booking("clinic", "appointment", "cancel")
+            apply.assert_not_called()
+            self.booking.change_booking("clinic", "appointment", "cancel", reason="patient-request")
+            apply.assert_called_once_with(
+                self.booking._policy.return_value, action="cancel", name="appointment", reason="patient-request",
+            )
+
+    def test_native_cancellation_blocks_billing_and_requires_event_write_permission(self):
+        policy = self.booking.BookingPolicy({"allow_native_cancel": True})
+        self.frappe.session.user = "owner"
+        appointment = Mock(doctype="Patient Appointment", owner="owner", docstatus=0,
+                           event="calendar", practitioner="doctor")
+        appointment.get.return_value = None
+        event = self.frappe.get_doc.return_value
+        event.check_permission.side_effect = PermissionError
+        update_status = Mock()
+        fee = "healthcare.healthcare.doctype.fee_validity.fee_validity"
+        native = "healthcare.healthcare.doctype.patient_appointment.patient_appointment"
+        with (
+            patch.dict(sys.modules, {
+                fee: SimpleNamespace(is_free_follow_up_enabled=Mock(return_value=False)),
+                native: SimpleNamespace(update_status=update_status),
+            }),
+            patch.object(policy, "route_containment_verified", return_value=True),
+            patch.object(policy, "_side_effects_disabled", return_value=True),
+        ):
+            self.frappe.db.get_value.side_effect = [0, None, None, "invoice"]
+            with self.assertRaisesRegex(ValueError, "linked record"):
+                policy.cancel_native(appointment)
+            self.frappe.get_doc.assert_not_called()
+            self.frappe.db.get_value.side_effect = [0, None, None, None, None]
+            with self.assertRaises(PermissionError):
+                policy.cancel_native(appointment)
+            event.check_permission.assert_called_once_with("write")
+            update_status.assert_not_called()

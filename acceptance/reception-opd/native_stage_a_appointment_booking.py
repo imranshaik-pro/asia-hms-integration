@@ -47,6 +47,9 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
             add_permission(doctype, ROLE, ptype="read")
         update_permission_property(appointment, ROLE, 0, "create", value=1)
         update_permission_property(appointment, ROLE, 0, "write", value=1)
+        add_permission("Event", ROLE, ptype="read")
+        update_permission_property("Event", ROLE, 0, "write", value=1)
+        update_permission_property("Event", ROLE, 0, "if_owner", value=1)
         users, credentials = zip(*(actor(f"capacity-receptionist-{i}", ROLE) for i in range(2)), strict=True)
         _, outsider = actor("capacity-outsider")
         for user in users:
@@ -65,9 +68,10 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         frappe.db.commit()
         print("Stage A appointment checkpoint: native fixture setup committed.", flush=True)
         update_site_config("asia_contained_appointment_clinic", clinic)
-        update_site_config("asia_disposable_appointment_booking", {
+        booking_config = {
             "clinic": clinic, "practitioners": practitioner, "units": units, "appointment_type": kind.name,
-        })
+        }
+        update_site_config("asia_disposable_appointment_booking", booking_config)
 
     def book(patient, provider, unit, time="09:00", token=None, company=clinic):
         return rpc(site, "asia_hms_integration.appointment_booking.book_appointment", token or credentials[0],
@@ -84,8 +88,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         assert (result[0], result[1].get("exc_type")) == (status, error)
 
     def capacity_denial(result):
-        denial(result, 417, "ValidationError")
-        assert "Appointment overlaps the locked schedule capacity." in result[1].get("_server_messages", "")
+        denial(result, 417, "AppointmentCapacityValidationError")
 
     apt01 = {}
 
@@ -170,7 +173,8 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         for response in results:
             kind_name = response[1].get("exc_type")
             allowed = {"PermissionError", "ValidationError", "OverlapError", "MandatoryError",
-                       "MaximumCapacityError", "OperationalError", "QueryDeadlockError"}
+                       "MaximumCapacityError", "OperationalError", "QueryDeadlockError",
+                       "AppointmentCapacityValidationError"}
             print(f"Stage A appointment contention response: HTTP {response[0]}, "
                   f"exception={kind_name if kind_name in allowed else 'unreported'}", flush=True)
         print(f"Stage A booking checkpoint: {len(session_ids)} MariaDB sessions passed the schedule lock.", flush=True)
@@ -318,11 +322,72 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         }
         print("PASS partial APT-03: native reschedule, check-in and rollback.", flush=True)
 
+    def cancellation():
+        auth = credentials[1]
+        with connection(site):
+            update_site_config("asia_disposable_appointment_booking", {**booking_config, "allow_native_cancel": True})
+        try:
+            booked = message(book(patients[1], practitioner[1], units[0], "11:00", token=auth),
+                             "independent eligible cancellation booking")
+
+            def cancel(booking=booked["name"], token=auth):
+                return rpc(site, "asia_hms_integration.appointment_booking.change_booking", token,
+                           clinic=clinic, appointment=booking, action="cancel", reason="patient-request")
+
+            def cancelled_state():
+                with connection(site):
+                    doc = frappe.get_doc(appointment, booked["name"])
+                    calendar = frappe.get_doc("Event", doc.event)
+                    return doc.as_dict(), calendar.as_dict()
+
+            before = snapshot()
+            before_documents = cancelled_state()
+            denial(cancel(token=outsider), 403, "PermissionError")
+            assert snapshot() == before and cancelled_state() == before_documents
+            native_audit = BookingPolicy.audit
+            injected = False
+
+            def fail_after_cancel(actor, action, observed):
+                nonlocal injected
+                native_audit(actor, action, observed)
+                injected = True
+                raise frappe.ValidationError("Synthetic appointment cancellation rollback.")
+
+            with patch.object(BookingPolicy, "audit", staticmethod(fail_after_cancel)):
+                denial(cancel(), 417, "ValidationError")
+            assert injected and snapshot() == before and cancelled_state() == before_documents
+
+            result = message(cancel(), "native eligible appointment cancellation")
+            assert result["name"] == booked["name"] and result["status"] == "Cancelled"
+            saved, calendar = cancelled_state()
+            assert saved["status"] == calendar["status"] == "Cancelled"
+            new = snapshot()
+            assert new[0] == tuple(value + (i == 2) for i, value in enumerate(before[0]))
+            assert new[1] == before[1]
+
+            linked = message(book(patients[1], practitioner[1], units[0], "11:00", token=auth),
+                             "reuse cancelled appointment slot")
+            assert linked["name"] != booked["name"]
+            with connection(site):
+                insert("Patient Encounter", patient=patients[1], practitioner=practitioner[1],
+                       company=clinic, appointment=linked["name"], appointment_type=kind.name)
+                frappe.db.commit()
+            linked_before = snapshot()
+            denial(cancel(booking=linked["name"]), 417, "ValidationError")
+            with connection(site):
+                assert frappe.db.get_value(appointment, linked["name"], "status") == "Scheduled"
+            assert snapshot() == linked_before
+            print("PASS partial APT-03: disposable native cancellation and linked-record denial.", flush=True)
+        finally:
+            with connection(site):
+                update_site_config("asia_disposable_appointment_booking", booking_config)
+
     try:
         run_independent_cases((
             ("APT-01 unavailable slot", unavailable_slot),
             ("APT-02 contention", contention),
             ("APT-01/03 lifecycle", lifecycle),
+            ("APT-03 eligible cancellation", cancellation),
         ))
     finally:
         if set(apt01) == {"validBooking", "unavailableBooking"}:

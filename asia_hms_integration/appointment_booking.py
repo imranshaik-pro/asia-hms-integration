@@ -17,6 +17,10 @@ from asia_hms_integration.scoped_appointment_workflow import Appointment
 ROLE = "ASIA CI Appointment Receptionist"
 
 
+class AppointmentCapacityValidationError(frappe.ValidationError):
+    """Stable native response for a conflict found under the schedule lock."""
+
+
 class BookingPolicy:
     def __init__(self, config):
         self.config = config
@@ -110,6 +114,43 @@ class BookingPolicy:
             raise PermissionError("Appointment transition denied.")
         return not self._side_effects_disabled()
 
+    def cancel_native(self, appointment):
+        from healthcare.healthcare.doctype.fee_validity.fee_validity import is_free_follow_up_enabled
+        from healthcare.healthcare.doctype.patient_appointment.patient_appointment import update_status
+
+        if (self.config.get("allow_native_cancel") is not True or not self.route_containment_verified()
+                or appointment.owner != frappe.session.user or appointment.docstatus != 0
+                or not appointment.event or appointment.get("inpatient_record")
+                or appointment.get("therapy_plan") or appointment.get("add_video_conferencing")
+                or not self._side_effects_disabled()
+                or frappe.db.get_value("Healthcare Practitioner", appointment.practitioner,
+                                       "enable_free_follow_ups", for_update=True)
+                or is_free_follow_up_enabled(appointment.practitioner, appointment.doctype)):
+            raise PermissionError("Appointment cancellation is unavailable.")
+
+        references = {"reference_dt": appointment.doctype, "reference_dn": appointment.name}
+        dependencies = [
+            ("Fee Validity", references), ("Fee Validity Reference", references),
+            ("Payment Request", {"reference_doctype": appointment.doctype, "reference_name": appointment.name}),
+        ]
+        if frappe.get_meta("Sales Invoice").has_field("appointment"):
+            dependencies.append(("Sales Invoice", {"appointment": appointment.name}))
+        for doctype, filters in dependencies:
+            if frappe.db.get_value(doctype, filters, "name", for_update=True):
+                raise ValueError("A linked record blocks appointment cancellation.")
+
+        event = frappe.get_doc("Event", appointment.event, for_update=True)
+        event.check_permission("write")
+        if (event.owner != appointment.owner or event.status != "Open"
+                or event.get("sync_with_google_calendar") or event.get("add_video_conferencing")
+                or get_datetime(event.starts_on) != get_datetime(appointment.appointment_datetime)
+                or get_datetime(event.ends_on) != get_datetime(appointment.appointment_end_datetime)):
+            raise PermissionError("Calendar event is outside the cancellation scope.")
+        update_status(appointment.name, "Cancelled")
+        event.reload()
+        if event.status != "Cancelled":
+            raise ValueError("Native calendar cancellation did not persist.")
+
     @staticmethod
     def schedule_fields(proposed):
         return {"appointment_date": proposed.start.date(), "appointment_time": proposed.start.time(),
@@ -131,6 +172,7 @@ class BookingPolicy:
             "book": "Scoped appointment booked.",
             "reschedule": "Scoped appointment rescheduled.",
             "check-in": "Scoped appointment checked in.",
+            "cancel": "Scoped appointment cancelled at the patient's request.",
         }
         saved.add_comment("Info", comments[action])
 
@@ -170,7 +212,7 @@ def _apply(policy, **request):
     except (PermissionError, frappe.DoesNotExistError):
         raise frappe.PermissionError("Appointment booking denied.") from None
     except AppointmentCapacityConflict:
-        raise frappe.ValidationError("Appointment overlaps the locked schedule capacity.") from None
+        raise AppointmentCapacityValidationError("Appointment overlaps the locked schedule capacity.") from None
     except ValueError:
         raise frappe.ValidationError("Appointment booking rejected.") from None
     result = asdict(booked)
@@ -191,10 +233,18 @@ def book_appointment(clinic, patient, practitioner, service_unit, start):
 
 
 @frappe.whitelist(methods=["POST"])
-def change_booking(clinic, appointment, action, start=None):
+def change_booking(clinic, appointment, action, start=None, reason=None):
     policy = _policy(clinic)
-    if not _text(appointment) or action not in ("reschedule", "check-in"):
+    if not _text(appointment) or action not in ("reschedule", "check-in", "cancel"):
         raise frappe.PermissionError("Appointment action is unavailable.")
+    if action == "cancel":
+        if policy.config.get("allow_native_cancel") is not True:
+            raise frappe.PermissionError("Appointment cancellation is unavailable.")
+        if start is not None or reason != "patient-request":
+            raise frappe.ValidationError("Appointment cancellation requires the approved reason.")
+        return _apply(policy, action=action, name=appointment, reason=reason)
+    if reason is not None:
+        raise frappe.ValidationError("This transition does not accept a cancellation reason.")
     if action == "reschedule":
         return _apply(policy, action=action, name=appointment, window=_window(policy, start))
     if start is not None:

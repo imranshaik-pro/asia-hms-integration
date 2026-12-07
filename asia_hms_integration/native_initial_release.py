@@ -253,15 +253,16 @@ class AppointmentOperations:
                 document.status = "Checked In"
                 self._write_appointment(document, document.save)
             else:
-                # Marley update_status can write directly and trigger linked
-                # cancellations. A proven supported native alternative is required.
-                raise PermissionError("Native cancellation route is unavailable.")
+                if reason != "patient-request" or proposed is None or proposed.status != "Cancelled":
+                    raise PermissionError("Native cancellation requires an approved scoped transition.")
+                self.policy.cancel_native(document)
+                document.reload()
         observed = self.policy.project(document)
         if ((observed.clinic, observed.patient, observed.practitioner, observed.service_unit)
                 != (proposed.clinic, proposed.patient, proposed.practitioner, proposed.service_unit)
                 or (observed.start, observed.end) != (proposed.start, proposed.end)
                 or (previous and observed.name != previous.name)
-                or (action == "check-in" and observed.status != "Checked In")):
+                or (action in ("check-in", "cancel") and observed.status != proposed.status)):
             raise ValueError("Native appointment differs from authorized operation.")
         self.policy.audit(actor, action, observed)
         return observed
