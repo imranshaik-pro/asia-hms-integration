@@ -222,7 +222,17 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
                 site, "frappe.core.doctype.data_import.data_import.form_start_import",
                 peer_auth, data_import=data_import.name,
             )
-        assert status == 200 and payload.get("message") is True
+        result = payload if isinstance(payload, dict) else {}
+        exception = result.get("exc_type")
+        if exception not in ("PermissionError", "ValidationError", "DoesNotExistError", "LinkValidationError"):
+            exception = "none" if exception is None else "unclassified"
+        started = result.get("message") is True
+        with site_connection(site):
+            unchanged = state() == before_import
+        safe_status = status if type(status) is int and 100 <= status <= 599 else "unclassified"
+        print(f"Stage A Patient CSV import start: status={safe_status} exception={exception} "
+              f"jobStarted={started} protectedStateUnchanged={unchanged}", flush=True)
+        assert status == 200 and started and unchanged
         with site_connection(site):
             logs = frappe.get_all("Data Import Log", filters={"data_import": data_import.name},
                                   fields=["success", "messages", "exception"])

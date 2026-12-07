@@ -83,6 +83,10 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         _, unprivileged_auth = actor("consultation-unprivileged")
         peer, peer_auth = actor("consultation-authorized-peer", ROLE)
         _, unscoped_auth = actor("consultation-unscoped-preparer", ROLE)
+        restricted_actors = {}
+        for missing_doctype in ("Patient", "Customer"):
+            label = missing_doctype.lower()
+            restricted_actors[missing_doctype] = actor(f"consultation-no-{label}-grant", ROLE)
         probe.at("grants")
         probe.require(bool(patient.customer and company.default_receivable_account))
         for doctype, value in (("Company", company.name), ("Patient", patient.name),
@@ -90,7 +94,10 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
                                ("Patient Encounter", unsigned.name),
                                ("Customer", patient.customer),
                                ("Account", company.default_receivable_account), ("Item", item.name), ("Item", stock_item.name)):
-            for user in (preparer, peer):
+            permitted_restricted_actors = (
+                user for missing_doctype, (user, _) in restricted_actors.items() if missing_doctype != doctype
+            )
+            for user in (preparer, peer, *permitted_restricted_actors):
                 insert("User Permission", user=user, allow=doctype, for_value=value,
                        apply_to_all_doctypes=0, applicable_for=doctype)
         probe.at("baseline")
@@ -147,6 +154,10 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.at("wrong-company")
         probe.deny(prepare(fixtures.pharmacy))
         probe.compare(rollback_state, snapshot())
+        for doctype, (_, credentials) in restricted_actors.items():
+            probe.at(f"missing-{doctype.lower()}-grant")
+            probe.deny(prepare(credentials=credentials))
+            probe.compare(rollback_state, snapshot())
         probe.at("unsigned-source")
         reject_invalid(prepare(encounter=unsigned))
         probe.compare(rollback_state, snapshot())
@@ -156,6 +167,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         for checkpoint, invalid in (
             ("missing-tariff", {"item": None}),
             ("invalid-tariff", {"rate": "0"}),
+            ("wrong-tariff-currency", {"currency": f"{company.default_currency}-INVALID"}),
             ("stock-tariff", {"item": stock_item.name}),
         ):
             probe.at(checkpoint)
