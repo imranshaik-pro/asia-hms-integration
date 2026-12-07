@@ -1,12 +1,15 @@
 """Authenticated Patient creation controls for the separate disposable run."""
 
 from concurrent.futures import ThreadPoolExecutor
+from csv import writer
+from io import StringIO
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
+from frappe.core.doctype.data_import.import_provider import get_import_provider
 from frappe.core.doctype.data_import.importer import Importer
 from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
@@ -193,6 +196,41 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         with site_connection(site):
             assert state() == final
         print("PASS partial REG-02 Patient pilot: one concurrent creation, replay, denial and rollback.", flush=True)
+        # Use the still-authorized peer so import cannot pass merely due to
+        # the earlier registrar revocation. This is a native inline job on
+        # the disposable site, with the same processing path as the worker.
+        with site_connection(site):
+            assert get_import_provider("Patient") is None
+            update_permission_property("Patient", PILOT_ROLE, 0, "import", value=1)
+            add_permission("Data Import", PILOT_ROLE, ptype="read")
+            update_permission_property("Data Import", PILOT_ROLE, 0, "write", value=1)
+            update_permission_property("Data Import", PILOT_ROLE, 0, "if_owner", value=1)
+            csv = StringIO()
+            rows = writer(csv)
+            rows.writerow(["First Name", "Gender", "Date of birth", "Mobile"])
+            rows.writerow(["ASIA CI Import Boundary Patient", sex, "2001-02-03", "+15555550844"])
+            attachment = insert("File", file_name="asia-stage-a-patient-import.csv", is_private=1,
+                                content=csv.getvalue().encode("utf-8"))
+            data_import = insert("Data Import", reference_doctype="Patient",
+                                 import_type="Insert New Records", import_file=attachment.file_url,
+                                 owner=peer, mute_emails=1)
+            assert data_import.payload_count == 1
+            frappe.db.commit()
+            before_import = state()
+        with patch.object(frappe, "in_test", True):
+            status, payload = rpc(
+                site, "frappe.core.doctype.data_import.data_import.form_start_import",
+                peer_auth, data_import=data_import.name,
+            )
+        assert status == 200 and payload.get("message") is True
+        with site_connection(site):
+            logs = frappe.get_all("Data Import Log", filters={"data_import": data_import.name},
+                                  fields=["success", "messages", "exception"])
+            assert len(logs) == 1 and not logs[0].success
+            detail = " ".join(str(logs[0].get(field) or "") for field in ("messages", "exception"))
+            assert "Patient identity writes require the guarded registration pilot." in detail
+            assert state() == before_import
+        print("PASS partial REG-02: authenticated CSV import job reached the Patient guard.", flush=True)
     finally:
         with site_connection(site):
             update_site_config("asia_registration_preparation", None)

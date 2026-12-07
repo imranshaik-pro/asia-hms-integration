@@ -6,12 +6,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from threading import Barrier, Lock
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import frappe
+from frappe.app import application
+from frappe.core.doctype.data_import.importer import Importer
 from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
 from frappe.utils import getdate, nowdate
+from werkzeug.test import Client
 
 from asia_hms_integration.appointment_booking import ROLE, BookingPolicy
 from asia_hms_integration.native_initial_release import AppointmentOperations, PreparationRecovery
@@ -240,6 +244,11 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         with patch.object(BookingPolicy, "audit", staticmethod(fail_after_audit)):
             denial(book(patients[0], practitioner[0], units[1], "10:00"), 417, "ValidationError")
         assert booking_injected and snapshot() == after
+        apt01["validBooking"] = {
+            "allowed": True, "persistedChanges": after[0][0] - before[0][0],
+            "calendarEvents": after[0][1] - before[0][1], "durationMinutes": int(persisted.duration),
+            "nativeAuthorization": True, "downstreamUnchanged": True,
+        }
 
         def change(action, start=None, *, name=result["name"], token=auth):
             args = {"clinic": clinic, "appointment": name, "action": action}
@@ -287,8 +296,8 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         replacement = message(book(patients[winner], practitioner[0], units[0], token=auth),
                               "reuse released appointment slot")
         assert replacement["name"] != result["name"]
-        denial(book(patients[winner], practitioner[0], units[0], "10:05"), 417, "ValidationError")
-        denial(change("reschedule", "09:05"), 417, "ValidationError")
+        capacity_denial(book(patients[winner], practitioner[0], units[0], "10:05"))
+        capacity_denial(change("reschedule", "09:05"))
 
         with connection(site):
             insert("Patient Encounter", patient=patients[winner], practitioner=practitioner[0],
@@ -315,12 +324,51 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         denial(book(patients[0], practitioner[0], units[1], "10:00", token=auth), 403, "PermissionError")
         denial(change("reschedule", "12:00", name=replacement["name"]), 403, "PermissionError")
         assert snapshot() == revoked
-        apt01["validBooking"] = {
-            "allowed": True, "persistedChanges": after[0][0] - before[0][0],
-            "calendarEvents": after[0][1] - before[0][1], "durationMinutes": int(persisted.duration),
-            "nativeAuthorization": True, "downstreamUnchanged": True,
-        }
         print("PASS partial APT-03: native reschedule, check-in and rollback.", flush=True)
+
+    def writer_containment():
+        before = snapshot()
+        values = {
+            "company": clinic, "patient": patients[1], "practitioner": practitioner[1],
+            "appointment_for": "Practitioner", "service_unit": units[0],
+            "appointment_type": kind.name, "appointment_date": str(date), "appointment_time": "13:00:00",
+        }
+        token = credentials[1]
+        response = Client(application).post(
+            "/api/resource/Patient%20Appointment", base_url=f"http://{site}",
+            headers={"Authorization": token, "Accept": "application/json"}, json=values,
+        )
+        denial((response.status_code, response.get_json(silent=True) or {}), 403, "PermissionError")
+        desk_document = {"doctype": appointment, "name": "new-patient-appointment-probe",
+                         "__islocal": 1, **values}
+        denial(rpc(site, "frappe.desk.form.save.savedocs", token,
+                   doc=json.dumps(desk_document), action="Save"), 403, "PermissionError")
+
+        def expect_hook_denial(attempt):
+            try:
+                attempt()
+            except frappe.PermissionError as error:
+                assert str(error) == "Use the clinic-scoped appointment operation."
+            else:
+                raise AssertionError("Appointment writer escaped the contained clinic guard.")
+
+        with connection(site):
+            importer_context = SimpleNamespace(
+                doctype=appointment, _uses_tree_aliases=False, data_import=frappe.new_doc("Data Import"),
+            )
+            frappe.set_user(users[1])
+            try:
+                assert frappe.has_permission(appointment, "create")
+                expect_hook_denial(lambda: Importer.insert_record(importer_context, frappe._dict(values)))
+            finally:
+                frappe.set_user("Administrator")
+                frappe.db.rollback()
+            try:
+                expect_hook_denial(lambda: insert(appointment, **values))
+            finally:
+                frappe.db.rollback()
+        assert snapshot() == before
+        print("PASS partial APT-03: REST, Desk, importer and internal ORM creation denied.", flush=True)
 
     def cancellation():
         auth = credentials[1]
@@ -330,9 +378,9 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
             booked = message(book(patients[1], practitioner[1], units[0], "11:00", token=auth),
                              "independent eligible cancellation booking")
 
-            def cancel(booking=booked["name"], token=auth):
+            def cancel(booking=booked["name"], token=auth, reason="patient-request"):
                 return rpc(site, "asia_hms_integration.appointment_booking.change_booking", token,
-                           clinic=clinic, appointment=booking, action="cancel", reason="patient-request")
+                           clinic=clinic, appointment=booking, action="cancel", reason=reason)
 
             def cancelled_state():
                 with connection(site):
@@ -343,6 +391,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
             before = snapshot()
             before_documents = cancelled_state()
             denial(cancel(token=outsider), 403, "PermissionError")
+            denial(cancel(reason="unsupported"), 417, "ValidationError")
             assert snapshot() == before and cancelled_state() == before_documents
             native_audit = BookingPolicy.audit
             injected = False
@@ -372,12 +421,25 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
                 insert("Patient Encounter", patient=patients[1], practitioner=practitioner[1],
                        company=clinic, appointment=linked["name"], appointment_type=kind.name)
                 frappe.db.commit()
+            def linked_documents():
+                with connection(site):
+                    original = frappe.get_doc(appointment, linked["name"])
+                    return original.as_dict(), frappe.get_doc("Event", original.event).as_dict()
+
             linked_before = snapshot()
+            linked_before_documents = linked_documents()
             denial(cancel(booking=linked["name"]), 417, "ValidationError")
-            with connection(site):
-                assert frappe.db.get_value(appointment, linked["name"], "status") == "Scheduled"
+            assert linked_documents() == linked_before_documents
             assert snapshot() == linked_before
-            print("PASS partial APT-03: disposable native cancellation and linked-record denial.", flush=True)
+            with connection(site):
+                user = frappe.get_doc("User", users[1])
+                user.set("roles", [row for row in user.roles if row.role != ROLE])
+                user.save()
+                frappe.db.commit()
+            revoked = snapshot()
+            denial(cancel(booking=linked["name"]), 403, "PermissionError")
+            assert snapshot() == revoked
+            print("PASS partial APT-03: disposable native cancellation, linked-record denial and revocation.", flush=True)
         finally:
             with connection(site):
                 update_site_config("asia_disposable_appointment_booking", booking_config)
@@ -387,6 +449,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
             ("APT-01 unavailable slot", unavailable_slot),
             ("APT-02 contention", contention),
             ("APT-01/03 lifecycle", lifecycle),
+            ("APT-03 writer containment", writer_containment),
             ("APT-03 eligible cancellation", cancellation),
         ))
     finally:
