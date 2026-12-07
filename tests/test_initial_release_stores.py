@@ -43,12 +43,28 @@ class InitialReleaseStoreTests(unittest.TestCase):
         self.assertEqual(len(document.insert.call_args.kwargs["set_name"]), 64)
         for field, value in values.items():
             setattr(document, field, value)
+        document.owner = scope[0]
         self.frappe.get_doc.side_effect = None
         self.frappe.get_doc.return_value = document
         intake.check_request(*scope, identity, None)
         self.assertEqual(intake.read_decision(*scope), decision)
         with self.assertRaises(ValueError):
             intake.check_request(*scope, Identity("Other Synthetic", identity.birth_date), None)
+        for field, replacement in (
+            ("owner", "other-actor"), ("decided_at", None), ("clinic", "other-clinic"),
+            ("review_state", "Not Required"), ("patient", "unexpected-patient"),
+        ):
+            with self.subTest(field=field):
+                original = getattr(document, field)
+                setattr(document, field, replacement)
+                try:
+                    with self.assertRaises(ValueError):
+                        intake.check_request(*scope, identity, None)
+                        intake.read_decision(*scope)
+                finally:
+                    setattr(document, field, original)
+        intake.check_request(*scope, identity, None)
+        self.assertEqual(intake.read_decision(*scope), decision)
         document.insert.assert_called_once()
 
     def test_origin_readback_and_exact_actor_audit(self):

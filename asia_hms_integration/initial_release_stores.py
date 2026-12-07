@@ -61,6 +61,7 @@ class RegistrationIntake:
         current = _current(self.frappe, REGISTRATION, key)
         if current is not None and (
             (current.actor, current.clinic, current.request_id) != (actor, clinic, request_id)
+            or current.owner != actor or not current.decided_at
             or not hmac.compare_digest(current.request_fingerprint, signature)
         ):
             raise ValueError("Registration request does not match the recorded decision.")
@@ -70,7 +71,16 @@ class RegistrationIntake:
         key, _, current = self.checked
         if key != _key(actor, clinic, request_id):
             raise ValueError("Registration request was not checked.")
-        return None if current is None else Match(current.decision, current.reason_code, current.patient or None)
+        if current is None:
+            return None
+        outcome = (current.decision, current.review_state, bool(current.patient))
+        if outcome not in {
+            ("new", "Not Required", False),
+            ("existing", "Not Required", True),
+            ("review", "Pending", False),
+        } or not current.reason_code:
+            raise ValueError("Registration decision requires reconciliation.")
+        return Match(current.decision, current.reason_code, current.patient or None)
 
     def timestamp(self):
         return self.clock()
