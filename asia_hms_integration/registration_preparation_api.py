@@ -15,13 +15,15 @@ from asia_hms_integration.patient_identity_resolution import Identity, normalize
 
 ROLE = "ASIA Registration Reviewer"
 SUPERVISOR = "ASIA Registration Supervisor"
+ROSTER = "ASIA Clinic Patient"
 
 
 class RegistrationScope:
     """Use current, explicit grants rather than cached roles or a broad lookup."""
 
-    def __init__(self, clinic):
+    def __init__(self, clinic, *, require_roster=False):
         self.clinic = clinic
+        self.require_roster = require_roster
 
     @staticmethod
     def _grants(actor, doctype, value=None):
@@ -46,11 +48,28 @@ class RegistrationScope:
             "name", for_update=True,
         ))
 
+    def _roster(self, clinic, patient_id=None):
+        if not frappe.db.table_exists(ROSTER):
+            raise PermissionError("Clinic patient roster is unavailable.")
+        filters = {"clinic": clinic, "active": 1}
+        if patient_id is not None:
+            filters["patient"] = patient_id
+        return set(frappe.db.get_values(ROSTER, filters, "patient", for_update=True, pluck=True))
+
     def patient_ids(self, actor, clinic):
-        return set(self._grants(actor, "Patient")) if clinic == self.clinic else set()
+        if clinic != self.clinic:
+            return set()
+        grants = set(self._grants(actor, "Patient"))
+        if not self.require_roster:
+            return grants
+        roster = self._roster(clinic)
+        if not roster or not roster <= grants:
+            raise PermissionError("Registration requires access to the complete clinic roster.")
+        return roster
 
     def has_patient(self, actor, clinic, patient_id):
-        return clinic == self.clinic and bool(self._grants(actor, "Patient", patient_id))
+        return (clinic == self.clinic and bool(self._grants(actor, "Patient", patient_id))
+                and (not self.require_roster or patient_id in self._roster(clinic, patient_id)))
 
     def can_review(self, actor, clinic, patient_id):
         return self.can_register(actor, clinic) and self.has_patient(actor, clinic, patient_id)
@@ -76,7 +95,7 @@ def prepare_identity(clinic, request_id, name, birth_date=None, phone=None, conf
         identity = Identity(name, birth, phone)
         recovery = PreparationRecovery(frappe, f"{__name__}.prepare_identity")
         decision = recovery.run(lambda: prepare_registration(
-            frappe, RegistrationScope(config["clinic"]),
+            frappe, RegistrationScope(config["clinic"], require_roster=config.get("require_clinic_roster") is True),
             RegistrationIntake(frappe, bytes.fromhex(config["signing_key"]), now_datetime),
             clinic=clinic, identity=identity, request_id=request_id, confirmed_internal_id=confirmed_internal_id,
             recovery=recovery,
@@ -110,11 +129,13 @@ def resolve_existing_identity(clinic, decision_name, patient_id, name, birth_dat
         if len(key) < 32 or birth.isoformat() != birth_date or birth > date.today():
             raise ValueError
         with savepoint(frappe):
-            scope = RegistrationScope(clinic)
-            if not scope.can_supervise(actor, clinic) or not scope.has_patient(actor, clinic, patient_id):
+            scope = RegistrationScope(clinic, require_roster=config.get("require_clinic_roster") is True)
+            if not scope.can_supervise(actor, clinic):
                 raise PermissionError
             company = frappe.get_doc("Company", clinic, for_update=True)
             company.check_permission("read")
+            if not scope.has_patient(actor, clinic, patient_id):
+                raise PermissionError
             decision = frappe.get_doc(REGISTRATION, decision_name, for_update=True)
             decision.check_permission("read")
             if (decision.clinic != clinic or decision.actor == actor or decision.owner != decision.actor

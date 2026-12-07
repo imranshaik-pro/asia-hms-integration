@@ -49,6 +49,29 @@ class RegistrationRouteTests(TestCase):
                                    "apply_to_all_doctypes": 0, "for_value": "patient"})
         self.assertFalse(scope.has_patient("reviewer", "other", "patient"))
 
+    def test_roster_requires_full_grant_coverage_before_discovery(self):
+        scope = self.route.RegistrationScope("clinic", require_roster=True)
+        self.frappe.db.table_exists.return_value = True
+        self.frappe.db.get_values.side_effect = [
+            ["one", "two", "other-clinic-grant"], ["one", "two"],
+            ["one"], ["one", "two"], ["one"], [],
+        ]
+        self.assertEqual(scope.patient_ids("actor", "clinic"), {"one", "two"})
+        with self.assertRaises(PermissionError):
+            scope.patient_ids("actor", "clinic")
+        self.assertFalse(scope.has_patient("actor", "clinic", "one"))
+        self.assertEqual(scope.patient_ids("actor", "wrong-clinic"), set())
+        for call in self.frappe.db.get_values.call_args_list:
+            self.assertTrue(call.kwargs["for_update"])
+
+    def test_roster_mode_denies_missing_or_empty_roster(self):
+        scope = self.route.RegistrationScope("clinic", require_roster=True)
+        self.frappe.db.get_values.return_value = []
+        self.frappe.db.table_exists.side_effect = [False, True]
+        for _ in range(2):
+            with self.assertRaises(PermissionError):
+                scope.patient_ids("actor", "clinic")
+
     def test_supervisor_resolution_is_default_disabled(self):
         with self.assertRaises(PermissionError):
             self.route.resolve_existing_identity("clinic", "a" * 64, "patient", "Synthetic", "2000-01-01")

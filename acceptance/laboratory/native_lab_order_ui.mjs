@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 
 // The caller supplies an authenticated, isolated browser context and a
@@ -82,5 +82,54 @@ export async function verifyLabRecordUiDenial({ page, origin, restrictedUser, fi
         }, { doctype: target.doctype, name, field, value });
         assert.deepEqual(attempt, { status: 403, exception: "PermissionError" });
         assert.ok(isDeepStrictEqual(await snapshot(), before), "Synthetic laboratory or downstream records changed");
+    }
+}
+
+// Positive writes use dedicated synthetic records, so they cannot mask a
+// restricted user's change to either denial target.
+export async function verifyLabRecordUiPositiveControl({
+    page, origin, labUser, fixtures, restrictedFixtures, readField, downstreamSnapshot,
+}) {
+    const site = new URL(origin);
+    assert.equal(site.protocol, "http:");
+    assert.ok(["localhost", "127.0.0.1", "[::1]"].includes(site.hostname));
+    assert.ok(site.port && site.pathname === "/" && !site.username && !site.password && !site.search && !site.hash);
+    assert.match(labUser, /^asia-native-[a-z0-9-]+@example\.invalid$/);
+
+    const targets = [
+        ["Lab Test", "lab-test", fixtures.result, restrictedFixtures.result],
+        ["Sample Collection", "sample-collection", fixtures.specimen, restrictedFixtures.specimen],
+    ];
+    for (const [, , fixture, restricted] of targets) {
+        assert.ok(typeof fixture.name === "string" && fixture.name.length > 0);
+        assert.ok(typeof restricted.name === "string" && restricted.name.length > 0);
+        assert.notEqual(fixture.name, restricted.name, "Positive and restricted fixtures must be distinct");
+        assert.match(fixture.field, /^[a-z][a-z0-9_]*$/);
+        assert.ok(typeof fixture.value === "string" && fixture.value.length > 0);
+    }
+
+    const session = await page.request.get(new URL("/api/method/frappe.auth.get_logged_user", site).href);
+    assert.equal(session.status(), 200);
+    assert.equal((await session.json()).message, labUser);
+    const downstreamBefore = await downstreamSnapshot();
+    for (const [doctype, route, { name, field, value }] of targets) {
+        assert.notEqual(await readField(doctype, name, field), value, "Positive control did not stage a new value");
+        await page.goto(new URL("/app/" + route + "/" + encodeURIComponent(name), site).href, { timeout: 15_000 });
+        assert.equal(new URL(page.url()).origin, site.origin);
+        const input = page.locator('[data-fieldname="' + field + '"]').locator("input:visible, textarea:visible");
+        await input.fill(value, { timeout: 10_000 });
+        const response = page.waitForResponse((reply) => {
+            const url = new URL(reply.url());
+            return url.origin === site.origin && url.pathname === "/api/method/frappe.desk.form.save.savedocs"
+                && reply.request().method() === "POST";
+        }, { timeout: 15_000 });
+        const [save] = await Promise.all([
+            response,
+            page.getByRole("button", { name: "Save", exact: true }).click({ timeout: 10_000 }),
+        ]);
+        assert.equal(save.status(), 200);
+        assert.equal(await readField(doctype, name, field), value);
+        assert.ok(isDeepStrictEqual(await downstreamSnapshot(), downstreamBefore),
+            "A positive Desk edit changed downstream records");
     }
 }

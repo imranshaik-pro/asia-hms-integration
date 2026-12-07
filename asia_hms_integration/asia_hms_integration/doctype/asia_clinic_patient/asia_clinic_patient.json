@@ -1,0 +1,34 @@
+{
+  "doctype": "DocType",
+  "name": "ASIA Clinic Patient",
+  "module": "ASIA HMS Integration",
+  "field_order": [
+    "clinic",
+    "patient",
+    "active"
+  ],
+  "fields": [
+    {
+      "fieldname": "clinic",
+      "label": "Clinic",
+      "fieldtype": "Link",
+      "options": "Company",
+      "reqd": 1
+    },
+    {
+      "fieldname": "patient",
+      "label": "Patient",
+      "fieldtype": "Link",
+      "options": "Patient",
+      "reqd": 1
+    },
+    {
+      "fieldname": "active",
+      "label": "Active",
+      "fieldtype": "Check",
+      "default": "1"
+    }
+  ],
+  "permissions": [],
+  "track_changes": 1
+}
