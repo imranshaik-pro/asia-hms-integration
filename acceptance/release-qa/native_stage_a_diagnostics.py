@@ -37,7 +37,7 @@ REASONS = {
 CHECKPOINTS = {
     "consultation": frozenset("""
         setup source tariff role grants native-permissions baseline configuration
-        wrong-company generic-insert origin-disable origin-denial rollback origin-enable late-rollback
+        wrong-company wrong-patient invalid-tariff generic-insert origin-disable origin-denial rollback origin-enable late-rollback
         sequential-create sequential-replay sequential-readback concurrent-baseline
         concurrent-dispatch concurrent-first concurrent-second concurrent-ownership replay
         invoice-readback invoice-line origin-readback neutrality submit unsafe-edit revocation

@@ -106,9 +106,11 @@ class ConsultationOrigins:
         if origin is None:
             return None
         expected = _decode(origin.draft_snapshot)
-        if origin.encounter != encounter_id or expected.encounter != encounter_id:
+        if (origin.encounter != encounter_id or expected.encounter != encounter_id
+                or origin.company != expected.company or not origin.sales_invoice
+                or not origin.owner or not origin.creation):
             raise ValueError("Consultation origin scope differs from its encounter.")
-        return SimpleNamespace(name=origin.sales_invoice, expected=expected, persisted=expected)
+        return SimpleNamespace(name=origin.sales_invoice, owner=origin.owner, expected=expected, persisted=expected)
 
     def read_draft_projection(self, name):
         """Read back the draft created in the current operation."""

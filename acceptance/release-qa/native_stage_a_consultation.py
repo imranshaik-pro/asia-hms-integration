@@ -92,14 +92,18 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         before = tuple(frappe.db.count(dt) for dt in ("Sales Invoice", ORIGIN))
         frappe.db.commit()
         probe.at("configuration")
-        update_site_config("asia_consultation_preparation", {
-            "company": company.name, "item": item.name, "currency": company.default_currency,
-            "rate": "250", "revision": "synthetic-1",
-        })
+        tariff = {"company": company.name, "item": item.name, "currency": company.default_currency,
+                  "rate": "250", "revision": "synthetic-1"}
+        update_site_config("asia_consultation_preparation", tariff)
 
-    def prepare(company_id=company.name, encounter=source, **kwargs):
+    def prepare(company_id=company.name, encounter=source, patient_id=patient.name, **kwargs):
         return rpc(site, "asia_hms_integration.consultation_preparation_api.prepare_draft", auth,
-                   encounter_id=encounter.name, patient_id=patient.name, company=company_id, **kwargs)
+                   encounter_id=encounter.name, patient_id=patient_id, company=company_id, **kwargs)
+
+    def reject_invalid(result):
+        status, payload = result
+        probe.require(status == 417 and payload.get("exc_type") == "ValidationError",
+                      expected=417, actual=status)
 
     def check_draft(name, encounter, *, detailed=False):
         invoice = frappe.get_doc("Sales Invoice", name)
@@ -127,6 +131,18 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
     try:
         probe.at("wrong-company")
         probe.deny(prepare(fixtures.pharmacy))
+        probe.at("wrong-patient")
+        reject_invalid(prepare(patient_id="ASIA-SYNTHETIC-NOT-THE-SOURCE"))
+        probe.compare(rollback_state, snapshot())
+        probe.at("invalid-tariff")
+        with site_connection(site):
+            update_site_config("asia_consultation_preparation", {**tariff, "rate": "0"})
+        try:
+            reject_invalid(prepare())
+            probe.compare(rollback_state, snapshot())
+        finally:
+            with site_connection(site):
+                update_site_config("asia_consultation_preparation", tariff)
         probe.at("generic-insert")
         probe.deny(rpc(site, "frappe.client.insert", auth, doc={
             "doctype": "Sales Invoice", "company": company.name, "customer": patient.customer,

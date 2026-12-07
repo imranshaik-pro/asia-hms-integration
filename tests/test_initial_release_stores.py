@@ -10,7 +10,7 @@ from asia_hms_integration.consultation_draft_service import ConsultationDraft
 from asia_hms_integration.initial_release_stores import (
     ConsultationOrigins, RegistrationIntake, protect_consultation_invoice,
 )
-from asia_hms_integration.native_initial_release import AppointmentOperations
+from asia_hms_integration.native_initial_release import AppointmentOperations, ConsultationOperations
 from asia_hms_integration.patient_identity_resolution import Identity, Match
 from asia_hms_integration.scoped_appointment_workflow import Appointment
 
@@ -67,6 +67,35 @@ class InitialReleaseStoreTests(unittest.TestCase):
         origins.record_preparation("actor", "enc", "draft", "clinic")
         with self.assertRaises(ValueError):
             origins.record_preparation("other", "enc", "draft", "clinic")
+
+    def test_replay_requires_current_actor_and_consistent_origin_company_and_audit(self):
+        adapter = ConsultationOperations(self.frappe, Mock())
+        origin, invoice = Mock(), Mock()
+        adapter.origins.stage_draft("draft", self.draft)
+        self.frappe.get_doc.return_value = origin
+        adapter.origins.insert_origin("enc", "draft", self.draft)
+        for field, value in self.frappe.get_doc.call_args.args[0].items():
+            setattr(origin, field, value)
+        origin.owner, origin.creation = "preparer", "synthetic timestamp"
+        invoice.owner = self.frappe.session.user = "preparer"
+        self.frappe.get_doc.side_effect = [origin, invoice]
+        adapter.check_invoice = Mock()
+        self.assertEqual(adapter.read_owned_draft("enc").name, "draft")
+        adapter.check_invoice.assert_called_once_with(invoice, self.draft)
+        for owner, actor in (("different-owner", "preparer"), ("preparer", "different-actor")):
+            with self.subTest(owner=owner, actor=actor):
+                invoice.owner, self.frappe.session.user = owner, actor
+                self.frappe.get_doc.side_effect = [origin, invoice]
+                with self.assertRaises(PermissionError):
+                    adapter.read_owned_draft("enc")
+        self.frappe.get_doc.side_effect = [origin]
+        origin.company = "wrong-company"
+        with self.assertRaises(ValueError):
+            adapter.read_owned_draft("enc")
+        self.frappe.get_doc.side_effect = [origin]
+        origin.company, origin.creation = "clinic", None
+        with self.assertRaises(ValueError):
+            adapter.read_owned_draft("enc")
 
     def test_owned_invoice_guard_blocks_direct_lifecycle_and_stock_edit(self):
         origins = ConsultationOrigins(self.frappe)

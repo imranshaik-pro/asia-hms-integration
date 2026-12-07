@@ -291,6 +291,8 @@ class ConsultationOperations:
             return None
         invoice = self.frappe.get_doc("Sales Invoice", owned.name, for_update=True)
         invoice.check_permission("read")
+        if invoice.owner != owned.owner or owned.owner != self.frappe.session.user:
+            raise PermissionError("Consultation draft ownership does not match the authorized actor.")
         self.check_invoice(invoice, owned.expected)
         return SimpleNamespace(name=owned.name, expected=owned.expected, persisted=owned.persisted)
 
