@@ -22,7 +22,20 @@ has_permission = {
     "ASIA Rx Handoff": "asia_hms_integration.handoff_permissions.handoff_permission",
 }
 
+_PATIENT_CREATION_GUARD = "asia_hms_integration.registration_creation.guard_patient_writer"
+
+override_whitelisted_methods = {
+    "healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status":
+        "asia_hms_integration.appointment_writer_guard.guarded_update_status",
+}
+
 doc_events = {
+    "Patient": {
+        "before_insert": _PATIENT_CREATION_GUARD,
+        "validate": _PATIENT_CREATION_GUARD,
+        "before_rename": _PATIENT_CREATION_GUARD,
+        "on_trash": _PATIENT_CREATION_GUARD,
+    },
     "Patient Encounter": {
         "on_submit": "asia_hms_integration.handoff.on_encounter_submit",
         "on_cancel": "asia_hms_integration.handoff.on_encounter_cancel",

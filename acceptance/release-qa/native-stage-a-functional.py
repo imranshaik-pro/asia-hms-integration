@@ -629,6 +629,9 @@ def run(site, deadlock_signal):
     identity_decision = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_identity_decision.py"
     ))
+    patient_creation = run_path(str(
+        Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_patient_creation.py"
+    ))
     opd = run_path(str(Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_cancel.py"))
     signed_handoff = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_signed_handoff.py"
@@ -660,6 +663,8 @@ def run(site, deadlock_signal):
         ("alternate-UOM", partial(stock_edges["run_uom_receipt"], site, fixtures, site_connection, insert, inventory)),
         ("OPD-03/04/05", partial(opd["run_after_stock"], site, fixtures, site_connection, insert, actor,
                                 request, rpc_request, required_message, QUANTITY, inventory, run_independent_cases)),
+        ("REG-02 Patient creation pilot", partial(patient_creation["run"], site, fixtures, site_connection,
+                                                insert, actor, rpc_request, inventory)),
     ))
 
 

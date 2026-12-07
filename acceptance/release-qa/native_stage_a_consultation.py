@@ -82,7 +82,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         for doctype, value in (("Company", company.name), ("Patient", patient.name),
                                ("Patient Encounter", source.name), ("Patient Encounter", sequential_source.name),
                                ("Customer", patient.customer),
-                               ("Account", company.default_receivable_account), ("Item", item.name)):
+                               ("Account", company.default_receivable_account), ("Item", item.name), ("Item", stock_item.name)):
             insert("User Permission", user=preparer, allow=doctype, for_value=value,
                    apply_to_all_doctypes=0, applicable_for=doctype)
         probe.at("baseline")
@@ -138,15 +138,19 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.at("wrong-patient")
         reject_invalid(prepare(patient_id="ASIA-SYNTHETIC-NOT-THE-SOURCE"))
         probe.compare(rollback_state, snapshot())
-        probe.at("invalid-tariff")
-        with site_connection(site):
-            update_site_config("asia_consultation_preparation", {**tariff, "rate": "0"})
-        try:
-            reject_invalid(prepare())
-            probe.compare(rollback_state, snapshot())
-        finally:
+        for checkpoint, invalid in (
+            ("invalid-tariff", {"rate": "0"}),
+            ("stock-tariff", {"item": stock_item.name}),
+        ):
+            probe.at(checkpoint)
             with site_connection(site):
-                update_site_config("asia_consultation_preparation", tariff)
+                update_site_config("asia_consultation_preparation", {**tariff, **invalid})
+            try:
+                reject_invalid(prepare())
+                probe.compare(rollback_state, snapshot())
+            finally:
+                with site_connection(site):
+                    update_site_config("asia_consultation_preparation", tariff)
         probe.at("generic-insert")
         probe.deny(rpc(site, "frappe.client.insert", auth, doc={
             "doctype": "Sales Invoice", "company": company.name, "customer": patient.customer,

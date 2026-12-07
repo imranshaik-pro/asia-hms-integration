@@ -1,0 +1,55 @@
+{
+  "doctype": "DocType",
+  "name": "ASIA Patient Creation",
+  "module": "ASIA HMS Integration",
+  "field_order": [
+    "actor",
+    "clinic",
+    "request_id",
+    "request_fingerprint",
+    "patient",
+    "created_at"
+  ],
+  "fields": [
+    {
+      "fieldname": "actor",
+      "label": "Actor",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "User"
+    },
+    {
+      "fieldname": "clinic",
+      "label": "Clinic",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Company"
+    },
+    {
+      "fieldname": "request_id",
+      "label": "Request ID",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "request_fingerprint",
+      "label": "Request Fingerprint",
+      "fieldtype": "Data",
+      "reqd": 1
+    },
+    {
+      "fieldname": "patient",
+      "label": "Patient",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Patient"
+    },
+    {
+      "fieldname": "created_at",
+      "label": "Created At",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}
