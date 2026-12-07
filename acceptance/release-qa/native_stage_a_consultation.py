@@ -59,7 +59,8 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.require(all(not frappe.db.exists(ORIGIN, {"encounter": doc.name})
                           for doc in (source, sequential_source)))
         unsigned = insert("Patient Encounter", patient=source.patient, practitioner=source.practitioner,
-                          company=source.company, encounter_date=source.encounter_date)
+                          company=source.company, encounter_date=source.encounter_date,
+                          appointment_type=source.appointment_type)
         probe.require(unsigned.docstatus == 0 and not unsigned.inpatient_record)
         patient = frappe.get_doc("Patient", source.patient)
         company = frappe.get_doc("Company", fixtures.clinic)

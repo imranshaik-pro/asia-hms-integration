@@ -636,6 +636,9 @@ def run(site, deadlock_signal):
     signed_handoff = run_path(str(
         Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_opd_signed_handoff.py"
     ))
+    appointment_booking = run_path(str(
+        Path(__file__).resolve().parents[1] / "reception-opd" / "native_stage_a_appointment_booking.py"
+    ))
     consultation = run_path(str(Path(__file__).with_name("native_stage_a_consultation.py")))
     snapshot_control = run_path(str(Path(__file__).with_name("native_stage_a_snapshot_control.py")))
     run_independent_cases((
@@ -644,6 +647,8 @@ def run(site, deadlock_signal):
                                             insert, actor, rpc_request, required_message, inventory)),
         ("OPD-01", partial(signed_handoff["run"], site, fixtures, site_connection, insert,
                            actor, rpc_request, required_message, inventory)),
+        ("APT-01/02 booking", partial(appointment_booking["run"], site, fixtures, site_connection,
+                                      insert, actor, rpc_request, required_message, inventory)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
         ("REG-02 preparation", partial(identity_decision["run"], site, fixtures, site_connection, insert,

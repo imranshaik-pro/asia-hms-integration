@@ -211,9 +211,15 @@ def run_clinician_review(site, fixtures, site_connection, insert, actor, rpc, me
         assert clinician
         _, outsider = actor("clinician-review-outsider")
         _, other_physician = actor("clinician-review-peer", "Physician")
-        add_permission(review.EVENT, "Physician", ptype="create")
-        update_permission_property(review.EVENT, "Physician", 0, "read", value=1)
-        update_permission_property(review.EVENT, "Physician", 0, "if_owner", value=1)
+        role = "ASIA CI Clinician Review"
+        insert("Role", role_name=role)
+        add_permission("Company", role, ptype="read")
+        add_permission(review.EVENT, role, ptype="create")
+        update_permission_property(review.EVENT, role, 0, "read", value=1)
+        update_permission_property(review.EVENT, role, 0, "if_owner", value=1)
+        account = frappe.get_doc("User", clinician)
+        account.append("roles", {"role": role})
+        account.save()
         insert("User Permission", user=clinician, allow="Company", for_value=fixtures.clinic,
                apply_to_all_doctypes=1)
         frappe.db.commit()
@@ -242,12 +248,24 @@ def run_clinician_review(site, fixtures, site_connection, insert, actor, rpc, me
         assert not observe()
         insert_review = review._insert
 
+        injected = False
+
         def fail_after_insert(*args, **kwargs):
+            nonlocal injected
             insert_review(*args, **kwargs)
+            injected = True
             raise frappe.ValidationError("Synthetic clinician review rollback probe.")
 
         with patch.object(review, "_insert", fail_after_insert):
-            reject(invoke("review", "linked-medication"), 417, "ValidationError")
+            response = invoke("review", "linked-medication")
+        exception = response[1].get("exc_type")
+        allowed = {"PermissionError", "ValidationError", "MandatoryError", "LinkValidationError"}
+        print("Stage A clinician review rollback diagnostic: " + json.dumps({
+            "httpStatus": response[0], "exception": exception if exception in allowed else "other",
+            "postInsertReached": injected,
+        }, sort_keys=True), flush=True)
+        reject(response, 417, "ValidationError")
+        assert injected
         assert not observe()
         expected = {"state": "reviewed", "cancellation_allowed": False}
         assert message(invoke("review", "linked-medication"), "clinician review") == expected
