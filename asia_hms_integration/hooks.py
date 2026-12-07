@@ -36,6 +36,11 @@ doc_events = {
         "before_rename": _PATIENT_CREATION_GUARD,
         "on_trash": _PATIENT_CREATION_GUARD,
     },
+    "Patient Appointment": {
+        event: "asia_hms_integration.appointment_writer_guard.guard_appointment_document"
+        for event in ("before_insert", "before_validate", "before_submit", "before_cancel",
+                     "before_update_after_submit", "before_rename", "on_trash")
+    },
     "Patient Encounter": {
         "on_submit": "asia_hms_integration.handoff.on_encounter_submit",
         "on_cancel": "asia_hms_integration.handoff.on_encounter_cancel",

@@ -13,7 +13,7 @@ from uuid import uuid4
 from asia_hms_integration.consultation_draft_service import prepare_consultation_draft
 from asia_hms_integration.initial_release_stores import ConsultationOrigins
 from asia_hms_integration.patient_identity_resolution import Identity, PatientCandidate, identity_audit, match_patient
-from asia_hms_integration.scoped_appointment_workflow import change_appointment
+from asia_hms_integration.scoped_appointment_workflow import WRITE_FLAG, change_appointment
 
 
 class PreparationRecovery:
@@ -212,6 +212,14 @@ class AppointmentOperations:
             raise ValueError("Only native appointment timing fields are accepted.")
         return fields
 
+    def _write_appointment(self, document, write):
+        previous = self.frappe.flags.get(WRITE_FLAG)
+        self.frappe.flags[WRITE_FLAG] = document
+        try:
+            write()
+        finally:
+            self.frappe.flags[WRITE_FLAG] = previous
+
     def apply_native(self, actor, action, previous, proposed, *, reason):
         if action == "book":
             document = self.frappe.get_doc({
@@ -221,16 +229,16 @@ class AppointmentOperations:
                 "appointment_type": self.policy.appointment_type(proposed),
             })
             document.update(self.schedule_fields(proposed))
-            document.insert()
+            self._write_appointment(document, document.insert)
         else:
             document = self.documents[previous.name]
             document.check_permission("write")
             if action == "reschedule":
                 document.update(self.schedule_fields(proposed))
-                document.save()
+                self._write_appointment(document, document.save)
             elif action == "check-in":
                 document.status = "Checked In"
-                document.save()
+                self._write_appointment(document, document.save)
             else:
                 # Marley update_status can write directly and trigger linked
                 # cancellations. A proven supported native alternative is required.

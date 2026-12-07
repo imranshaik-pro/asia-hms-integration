@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import frappe
 import frappe.app
+from frappe.installer import update_site_config
 from frappe.utils import get_datetime, nowdate
 
 from asia_hms_integration.handoff import on_encounter_submit
@@ -164,3 +165,33 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         "status": handoff.status, "replayIdsMatch": replayed_names == submitted_names,
         "observedLinks": aliases, "sourceLinks": aliases,
     }, sort_keys=True), flush=True)
+
+    # This independent denial control reuses the authenticated and persisted
+    # booking already proved above. It never attempts clinical cancellation.
+    with site_connection(site):
+        assert not frappe.conf.get("asia_contained_appointment_clinic")
+        original_appointment = frappe.get_doc(APPOINTMENT, appointment["name"])
+        frappe.set_user(physician)
+        try:
+            original_appointment.check_permission("write")
+        finally:
+            frappe.set_user("Administrator")
+        original_fields = original_appointment.as_dict()
+        original_ledgers = inventory()
+        update_site_config("asia_contained_appointment_clinic", fixtures.clinic)
+    try:
+        for method, fields in (
+            ("healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status",
+             {"appointment_id": appointment["name"], "status": "Checked In"}),
+            ("frappe.client.set_value", {"doctype": APPOINTMENT, "name": appointment["name"],
+                                         "fieldname": "status", "value": "Checked In"}),
+        ):
+            status, payload = rpc_request(site, method, auth, **fields)
+            assert (status, payload.get("exc_type")) == (403, "PermissionError")
+        with site_connection(site):
+            assert frappe.get_doc(APPOINTMENT, appointment["name"]).as_dict() == original_fields
+            assert inventory() == original_ledgers
+        print("PASS partial appointment containment: legacy and generic native writes denied.", flush=True)
+    finally:
+        with site_connection(site):
+            update_site_config("asia_contained_appointment_clinic", None)

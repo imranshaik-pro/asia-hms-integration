@@ -46,3 +46,44 @@ class AppointmentWriterGuardTests(TestCase):
                 with patch.dict(sys.modules, self.modules), self.assertRaises(PermissionError):
                     self.api.guarded_update_status("appointment", "Checked In")
         self.upstream.assert_not_called()
+
+    def test_contained_clinic_denies_generic_insert_edit_rename_and_delete(self):
+        self.frappe.conf["asia_contained_appointment_clinic"] = "clinic"
+        self.frappe.flags = {}
+        appointment = Mock(company="clinic")
+        appointment.get_doc_before_save.return_value = None
+        for method in ("before_insert", "before_validate", "before_submit", "before_cancel",
+                       "before_update_after_submit", "before_rename", "on_trash"):
+            with self.subTest(method=method), self.assertRaises(PermissionError):
+                self.api.guard_appointment_document(appointment, method)
+
+    def test_only_exact_guarded_document_can_write_and_never_move_clinics(self):
+        self.frappe.conf["asia_contained_appointment_clinic"] = "clinic"
+        appointment = Mock(company="clinic")
+        appointment.get_doc_before_save.return_value = SimpleNamespace(company="clinic")
+        self.frappe.flags = {self.api.WRITE_FLAG: appointment}
+        self.api.guard_appointment_document(appointment, "before_validate")
+        appointment.company = "other"
+        with self.assertRaises(PermissionError):
+            self.api.guard_appointment_document(appointment, "before_validate")
+
+    def test_service_clears_document_boundary_on_native_failure(self):
+        from asia_hms_integration.native_initial_release import AppointmentOperations
+
+        old, document = object(), Mock()
+        self.frappe.flags = {self.api.WRITE_FLAG: old}
+
+        def native_write():
+            self.assertIs(self.frappe.flags[self.api.WRITE_FLAG], document)
+            raise ValueError("native fixture failure")
+
+        with self.assertRaises(ValueError):
+            AppointmentOperations(self.frappe, Mock())._write_appointment(document, native_write)
+        self.assertIs(self.frappe.flags[self.api.WRITE_FLAG], old)
+
+    def test_unconfigured_and_unrelated_clinics_keep_native_document_writes(self):
+        appointment = Mock(company="other")
+        self.api.guard_appointment_document(appointment, "before_validate")
+        self.frappe.conf["asia_contained_appointment_clinic"] = "clinic"
+        appointment.get_doc_before_save.return_value = SimpleNamespace(company="other")
+        self.api.guard_appointment_document(appointment, "before_validate")

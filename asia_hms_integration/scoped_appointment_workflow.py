@@ -4,6 +4,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 
+WRITE_FLAG = "asia_scoped_appointment_write"
+
+
 @dataclass(frozen=True)
 class Appointment:
     clinic: str

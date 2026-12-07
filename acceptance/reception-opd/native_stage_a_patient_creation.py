@@ -22,6 +22,10 @@ SETTINGS = {"patient_name_by": "Naming Series", "send_registration_msg": 0,
 def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
     clinic = fixtures.clinic
 
+    def audit_state():
+        return tuple(tuple(frappe.get_all(kind, pluck="name", order_by="name"))
+                     for kind in ("Comment", "Version"))
+
     def state():
         return (
             tuple(tuple(frappe.get_all(kind, pluck="name", order_by="name"))
@@ -43,13 +47,16 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         update_permission_property(creation.RECEIPT, PILOT_ROLE, 0, "read", value=1)
         update_permission_property(creation.RECEIPT, PILOT_ROLE, 0, "if_owner", value=1)
         registrar, auth = actor("registration-creation", ROLE, PILOT_ROLE)
+        peer, peer_auth = actor("registration-creation-peer", ROLE, PILOT_ROLE)
         _, outsider = actor("registration-creation-outsider")
-        insert("User Permission", user=registrar, allow="Company", for_value=clinic,
-               apply_to_all_doctypes=0, applicable_for="Company")
+        for authorized in (registrar, peer):
+            insert("User Permission", user=authorized, allow="Company", for_value=clinic,
+                   apply_to_all_doctypes=0, applicable_for="Company")
         for field, value in SETTINGS.items():
             frappe.db.set_single_value("Healthcare Settings", field, value)
         frappe.db.commit()
         baseline = state()
+        audit_baseline = audit_state()
         config = {"clinic": clinic, "signing_key": uuid4().hex + uuid4().hex,
                   "require_clinic_roster": True, "allow_distinct_creation": True}
         assert creation.pilot_enabled(config)
@@ -73,7 +80,25 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             "dob": "2001-02-03", "sex": sex,
         }), 403, "PermissionError")
         with site_connection(site):
-            assert state() == baseline
+            assert state() == baseline and audit_state() == audit_baseline
+            member = frappe.db.get_value(ROSTER, {"clinic": clinic, "patient": fixtures.patient}, "name")
+            assert member
+            membership = frappe.get_doc(ROSTER, member)
+            membership.active = 0
+            membership.save()
+            frappe.db.commit()
+            incomplete_audit = audit_state()
+        try:
+            deny_http(request(auth, token), 403, "PermissionError")
+            with site_connection(site):
+                assert state() == baseline and audit_state() == incomplete_audit
+        finally:
+            with site_connection(site):
+                membership = frappe.get_doc(ROSTER, member)
+                membership.active = 1
+                membership.save()
+                frappe.db.commit()
+                after_restoration_audit = audit_state()
 
         original_insert = creation._insert
         def fail_after_receipt(*args, **kwargs):
@@ -83,7 +108,7 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         with patch.object(creation, "_insert", fail_after_receipt):
             deny_http(request(auth, token), 417, "ValidationError")
         with site_connection(site):
-            assert state() == baseline
+            assert state() == baseline and audit_state() == after_restoration_audit
 
         barrier = Barrier(2, timeout=15)
         def compete():
@@ -111,11 +136,25 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         distinct = request(auth, uuid4().hex, birth_date="2002-12-20", phone="+15555550842")
         assert distinct[0] == 200
         assert distinct[1]["message"]["patient_id"] != patient_id
+        actor_barrier = Barrier(2, timeout=15)
+
+        def compete_across_actors(credentials):
+            actor_barrier.wait()
+            return request(credentials, uuid4().hex, name="ASIA CI Cross Actor Patient",
+                           birth_date="2003-12-20", phone="+15555550843")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [executor.submit(compete_across_actors, credentials) for credentials in (auth, peer_auth)]
+            across_actors = [future.result(timeout=30) for future in futures]
+        assert sorted(response[0] for response in across_actors) == [200, 417]
+        for response in across_actors:
+            if response[0] == 417:
+                deny_http(response, 417, "ValidationError")
         with site_connection(site):
             final = state()
-            assert len(final[0][0]) == len(baseline[0][0]) + 2
-            assert len(final[0][3]) == len(baseline[0][3]) + 2
-            assert len(final[0][4]) == len(baseline[0][4]) + 2
+            assert len(final[0][0]) == len(baseline[0][0]) + 3
+            assert len(final[0][3]) == len(baseline[0][3]) + 3
+            assert len(final[0][4]) == len(baseline[0][4]) + 3
             assert final[1] == baseline[1]
             user = frappe.get_doc("User", registrar)
             user.set("roles", [entry for entry in user.roles if entry.role != PILOT_ROLE])
