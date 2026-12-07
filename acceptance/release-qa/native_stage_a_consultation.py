@@ -146,6 +146,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         reject_invalid(prepare(patient_id="ASIA-SYNTHETIC-NOT-THE-SOURCE"))
         probe.compare(rollback_state, snapshot())
         for checkpoint, invalid in (
+            ("missing-tariff", {"item": None}),
             ("invalid-tariff", {"rate": "0"}),
             ("stock-tariff", {"item": stock_item.name}),
         ):

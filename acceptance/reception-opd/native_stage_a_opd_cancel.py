@@ -1,13 +1,18 @@
 """Exercise native encounter cancellation and pharmacist scope on Stage A."""
 
 import json
+import os
 from functools import partial
 from pathlib import Path
 from runpy import run_path
 from unittest.mock import patch
 
 import frappe
+from frappe.installer import update_site_config
 from frappe.model import delete_doc
+from frappe.permissions import add_permission, update_permission_property
+
+from asia_hms_integration import opd_clinician_review as review
 
 
 HANDOFF = "ASIA Rx Handoff"
@@ -189,6 +194,90 @@ def run_scope(site, fixtures, site_connection, rpc_request, required_message):
     print("Stage A native case OPD-05: " + json.dumps(evidence, sort_keys=True), flush=True)
 
 
+def run_clinician_review(site, fixtures, site_connection, insert, actor, rpc, message, inventory):
+    endpoint = "asia_hms_integration.opd_clinician_review.record_review"
+    handoff_name, _ = fixtures.opd_cancellations["clinician-review"]
+    auth = fixtures.opd_physician_auth
+    with site_connection(site):
+        run_id = os.environ.get("GITHUB_RUN_ID", "")
+        assert (os.environ.get("GITHUB_ACTIONS") == "true" and run_id.isdecimal()
+                and site == f"phase2b-{run_id}.test")
+        assert frappe.db.table_exists(review.EVENT)
+        handoff = frappe.get_doc(HANDOFF, handoff_name)
+        encounter_id = handoff.source_encounter
+        encounter = frappe.get_doc(ENCOUNTER, encounter_id)
+        assert encounter.docstatus == 1
+        clinician = frappe.db.get_value("Healthcare Practitioner", encounter.practitioner, "user_id")
+        assert clinician
+        _, outsider = actor("clinician-review-outsider")
+        _, other_physician = actor("clinician-review-peer", "Physician")
+        add_permission(review.EVENT, "Physician", ptype="create")
+        update_permission_property(review.EVENT, "Physician", 0, "read", value=1)
+        update_permission_property(review.EVENT, "Physician", 0, "if_owner", value=1)
+        insert("User Permission", user=clinician, allow="Company", for_value=fixtures.clinic,
+               apply_to_all_doctypes=1)
+        frappe.db.commit()
+        before = cancellation_snapshot(encounter, handoff, inventory)
+        update_site_config("asia_opd_clinician_review", {"enabled": True, "clinic": fixtures.clinic})
+
+    def observe():
+        with site_connection(site):
+            source = frappe.get_doc(ENCOUNTER, encounter_id)
+            handoff = frappe.get_doc(HANDOFF, handoff_name)
+            assert cancellation_snapshot(source, handoff, inventory) == before
+            return frappe.get_all(review.EVENT, filters={"encounter": encounter_id},
+                                  fields=["*"], order_by="action")
+
+    def invoke(action, reason, credentials=auth):
+        return rpc(site, endpoint, credentials, encounter_id=encounter_id,
+                   action=action, reason=reason)
+
+    def reject(result, status, kind):
+        assert result[0] == status and result[1].get("exc_type") == kind
+
+    try:
+        assert not observe()
+        reject(invoke("review", "linked-medication", outsider), 403, "PermissionError")
+        reject(invoke("review", "linked-medication", other_physician), 403, "PermissionError")
+        assert not observe()
+        insert_review = review._insert
+
+        def fail_after_insert(*args, **kwargs):
+            insert_review(*args, **kwargs)
+            raise frappe.ValidationError("Synthetic clinician review rollback probe.")
+
+        with patch.object(review, "_insert", fail_after_insert):
+            reject(invoke("review", "linked-medication"), 417, "ValidationError")
+        assert not observe()
+        expected = {"state": "reviewed", "cancellation_allowed": False}
+        assert message(invoke("review", "linked-medication"), "clinician review") == expected
+        events = observe()
+        assert len(events) == 1
+        assert message(invoke("review", "linked-medication"), "clinician review replay") == expected
+        reject(invoke("review", "fulfillment-uncertain"), 417, "ValidationError")
+        assert observe() == events
+        assert message(invoke("escalate", "pharmacy-reconciliation"), "clinician escalation") == {
+            "state": "escalated", "cancellation_allowed": False,
+        }
+        events = observe()
+        assert [(row.action, row.reason) for row in events] == [
+            ("escalate", "pharmacy-reconciliation"), ("review", "linked-medication"),
+        ]
+        assert all(row.owner == row.clinician == clinician and row.clinic == fixtures.clinic
+                   and row.recorded_at for row in events)
+        with site_connection(site):
+            user = frappe.get_doc("User", clinician)
+            user.set("roles", [role for role in user.roles if role.role != "Physician"])
+            user.save()
+            frappe.db.commit()
+        reject(invoke("review", "linked-medication"), 403, "PermissionError")
+        assert observe() == events
+        print("PASS partial OPD-04 clinician review: reasons, replay, revocation and rollback.", flush=True)
+    finally:
+        with site_connection(site):
+            update_site_config("asia_opd_clinician_review", None)
+
+
 def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc_request,
                     required_message, quantity, inventory, run_independent_cases):
     """Create OPD-only records after the stock acceptance invariants were verified."""
@@ -207,7 +296,7 @@ def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc
             "Healthcare Practitioner", first_name="ASIA CI Cancellation Prescriber", user_id=physician,
         )
         fixtures.opd_cancellations = {}
-        for label in ("pending", "reviewed"):
+        for label in ("pending", "reviewed", "clinician-review"):
             encounter = insert(
                 ENCOUNTER, patient=source.patient, company=fixtures.clinic,
                 practitioner=practitioner.name, appointment_type=source.appointment_type,
@@ -232,4 +321,6 @@ def run_after_stock(site, fixtures, site_connection, insert, actor, request, rpc
                            rpc_request, required_message)),
         ("OPD-04", partial(run, site, fixtures, site_connection, request, rpc_request,
                            required_message, quantity, inventory, run_independent_cases)),
+        ("OPD-04 clinician review", partial(run_clinician_review, site, fixtures, site_connection, insert,
+                                            actor, rpc_request, required_message, inventory)),
     ))
