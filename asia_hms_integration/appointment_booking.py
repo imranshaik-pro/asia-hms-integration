@@ -8,7 +8,9 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.utils import get_datetime, get_system_timezone, now_datetime
 
-from asia_hms_integration.native_initial_release import PreparationRecovery, transition_appointment
+from asia_hms_integration.native_initial_release import (
+    AppointmentCapacityConflict, PreparationRecovery, transition_appointment,
+)
 from asia_hms_integration.scoped_appointment_workflow import Appointment
 
 
@@ -167,6 +169,8 @@ def _apply(policy, **request):
         booked = recovery.run(lambda: transition_appointment(frappe, policy, recovery=recovery, **request))
     except (PermissionError, frappe.DoesNotExistError):
         raise frappe.PermissionError("Appointment booking denied.") from None
+    except AppointmentCapacityConflict:
+        raise frappe.ValidationError("Appointment overlaps the locked schedule capacity.") from None
     except ValueError:
         raise frappe.ValidationError("Appointment booking rejected.") from None
     result = asdict(booked)

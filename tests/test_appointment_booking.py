@@ -72,3 +72,9 @@ class NativeBookingTests(TestCase):
             with self.assertRaises(ValueError):
                 self.booking.change_booking("clinic", "appointment", "check-in", "tomorrow")
             apply.assert_not_called()
+
+    def test_capacity_conflict_has_a_distinct_native_denial(self):
+        with patch.object(self.booking, "transition_appointment",
+                          side_effect=self.booking.AppointmentCapacityConflict):
+            with self.assertRaisesRegex(ValueError, "overlaps the locked schedule capacity"):
+                self.booking._apply(Mock(), action="book")

@@ -10,7 +10,9 @@ from asia_hms_integration.consultation_draft_service import ConsultationDraft
 from asia_hms_integration.initial_release_stores import (
     ConsultationOrigins, RegistrationIntake, protect_consultation_invoice, record_registration_review,
 )
-from asia_hms_integration.native_initial_release import AppointmentOperations, ConsultationOperations
+from asia_hms_integration.native_initial_release import (
+    AppointmentCapacityConflict, AppointmentOperations, ConsultationOperations,
+)
 from asia_hms_integration.patient_identity_resolution import Identity, Match
 from asia_hms_integration.scoped_appointment_workflow import Appointment
 
@@ -150,7 +152,8 @@ class InitialReleaseStoreTests(unittest.TestCase):
         start = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)
         appointment = Appointment("clinic", "patient", "physician", "unit", start, start + timedelta(minutes=15))
         self.frappe.db.sql.return_value = [("conflict",)]
-        self.assertFalse(adapter.slot_available(appointment, exclude="rescheduled"))
+        with self.assertRaises(AppointmentCapacityConflict):
+            adapter.slot_available(appointment, exclude="rescheduled")
         sql, params = self.frappe.db.sql.call_args.args
         self.assertIn("FOR UPDATE", sql)
         self.assertEqual(params["excluded"], "rescheduled")

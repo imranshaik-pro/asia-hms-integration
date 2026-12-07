@@ -1,5 +1,6 @@
 """Native capacity-one booking probe for the disposable source site."""
 
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -82,12 +83,19 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
     def denial(result, status, error):
         assert (result[0], result[1].get("exc_type")) == (status, error)
 
+    def capacity_denial(result):
+        denial(result, 417, "ValidationError")
+        assert "Appointment overlaps the locked schedule capacity." in result[1].get("_server_messages", "")
+
+    apt01 = {}
+
     def unavailable_slot():
         before = snapshot()
         response = book(patients[0], practitioner[0], units[0], "14:15")
         denial(response, 417, "ValidationError")
         assert "Practitioner Availability" in response[1].get("_server_messages", "")
         assert snapshot() == before
+        apt01["unavailableBooking"] = {"allowed": False, "persistedChanges": 0, "httpStatus": response[0]}
         print("Stage A appointment checkpoint: native unavailable-slot rejection rolled back.", flush=True)
     def contention():
         before = snapshot()
@@ -169,7 +177,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         assert len(session_ids) == 2
         assert sorted(response[0] for response in results) == [200, 417]
         winner = next(i for i, response in enumerate(results) if response[0] == 200)
-        denial(results[1 - winner], 417, "ValidationError")
+        capacity_denial(results[1 - winner])
         result = message(results[winner], "native capacity-one booking")
         user, auth = users[winner], credentials[winner]
         with connection(site):
@@ -181,11 +189,19 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         after = snapshot()
         assert after[0] == tuple(count + (i < 3) for i, count in enumerate(before[0]))
         assert after[1] == before[1]
-        denial(book(patients[winner], practitioner[1], units[1], "08:05"), 417, "ValidationError")
-        denial(book(patients[1 - winner], practitioner[0], units[1], "08:05"), 417, "ValidationError")
-        denial(book(patients[1 - winner], practitioner[1], units[0], "08:05"), 417, "ValidationError")
+        capacity_denial(book(patients[winner], practitioner[1], units[1], "08:05"))
+        capacity_denial(book(patients[1 - winner], practitioner[0], units[1], "08:05"))
+        capacity_denial(book(patients[1 - winner], practitioner[1], units[0], "08:05"))
         assert snapshot() == after
-        print("PASS partial APT-02: capacity-one and three native overlap controls.", flush=True)
+        print("Stage A native case APT-02-v1: " + json.dumps({
+            "capacity": 1, "independentSessions": len(session_ids),
+            "completedTransactions": len(results), "committedBookings": after[0][0] - before[0][0],
+            "availableSpotsAfter": 1 - (after[0][0] - before[0][0]),
+            "calendarEvents": after[0][1] - before[0][1], "capacityRejected": True,
+            "outcomes": sorted(response[0] for response in results),
+            "patientOverlapRejected": True, "practitionerOverlapRejected": True,
+            "serviceUnitOverlapRejected": True, "downstreamUnchanged": True,
+        }, sort_keys=True), flush=True)
 
     def lifecycle():
         before = snapshot()
@@ -209,13 +225,18 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         }), 403, "PermissionError")
         native_audit = BookingPolicy.audit
 
+        booking_injected = False
+
         def fail_after_audit(*args):
+            nonlocal booking_injected
             native_audit(*args)
+            booking_injected = True
             raise frappe.ValidationError("Synthetic appointment rollback probe.")
 
         with patch.object(BookingPolicy, "audit", staticmethod(fail_after_audit)):
             denial(book(patients[0], practitioner[0], units[1], "10:00"), 417, "ValidationError")
-        assert snapshot() == after
+        assert booking_injected and snapshot() == after
+
         def change(action, start=None, *, name=result["name"], token=auth):
             args = {"clinic": clinic, "appointment": name, "action": action}
             if start is not None:
@@ -290,7 +311,12 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         denial(book(patients[0], practitioner[0], units[1], "10:00", token=auth), 403, "PermissionError")
         denial(change("reschedule", "12:00", name=replacement["name"]), 403, "PermissionError")
         assert snapshot() == revoked
-        print("PASS partial APT-01/03: booking, reschedule, check-in and rollback.", flush=True)
+        apt01["validBooking"] = {
+            "allowed": True, "persistedChanges": after[0][0] - before[0][0],
+            "calendarEvents": after[0][1] - before[0][1], "durationMinutes": int(persisted.duration),
+            "nativeAuthorization": True, "downstreamUnchanged": True,
+        }
+        print("PASS partial APT-03: native reschedule, check-in and rollback.", flush=True)
 
     try:
         run_independent_cases((
@@ -299,6 +325,8 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
             ("APT-01/03 lifecycle", lifecycle),
         ))
     finally:
+        if set(apt01) == {"validBooking", "unavailableBooking"}:
+            print("Stage A native case APT-01-v1: " + json.dumps(apt01, sort_keys=True), flush=True)
         with connection(site):
             update_site_config("asia_disposable_appointment_booking", None)
             update_site_config("asia_contained_appointment_clinic", None)

@@ -136,6 +136,10 @@ def prepare_registration(frappe, scope, intake, *, clinic, identity, request_id,
         return decision
 
 
+class AppointmentCapacityConflict(ValueError):
+    """The locked native schedule contains an overlapping appointment."""
+
+
 class AppointmentOperations:
     """Use native Document insert/save with a current schedule and role boundary.
 
@@ -211,7 +215,9 @@ class AppointmentOperations:
                  "practitioner": appointment.practitioner, "unit": appointment.service_unit,
                  "starts": start.time(), "ends": end.time()},
             )
-        return not conflict
+        if conflict:
+            raise AppointmentCapacityConflict
+        return True
 
     def schedule_fields(self, proposed):
         fields = self.policy.schedule_fields(proposed)
