@@ -19,7 +19,8 @@ from asia_hms_integration.scoped_appointment_workflow import WRITE_FLAG, change_
 class PreparationRecovery:
     """Own one read-only-before-write POST attempt and at most one fresh replay."""
 
-    def __init__(self, frappe, endpoint):
+    def __init__(self, frappe, endpoint, *, conflict_codes=(1020,)):
+        self.conflict_codes = conflict_codes
         self.frappe = frappe
         self.conflict = None
         request = getattr(frappe, "request", None)
@@ -43,7 +44,7 @@ class PreparationRecovery:
             yield
         except self.frappe.QueryDeadlockError as error:
             cause = error.__cause__
-            if self.can_rollback() and cause is not None and cause.args[:1] == (1020,):
+            if self.can_rollback() and cause is not None and cause.args and cause.args[0] in self.conflict_codes:
                 self.conflict = error
             raise
 
@@ -143,19 +144,24 @@ class AppointmentOperations:
     Marley route containment must be installed and verified before use.
     """
 
-    def __init__(self, frappe, policy):
+    def __init__(self, frappe, policy, recovery=None):
         self.frappe = frappe
         self.policy = policy
+        self.recovery = recovery
         self.documents = {}
 
     def transaction(self):
         self.documents.clear()
-        return savepoint(self.frappe)
+        return savepoint(self.frappe, self.recovery)
+
+    def current_read(self):
+        return self.recovery.ownership_read() if self.recovery is not None else nullcontext()
 
     def lock_schedule(self):
         # The same configured company row must protect every participating writer.
-        lock = self.frappe.get_doc("Company", self.policy.schedule_lock_company(), for_update=True)
-        lock.check_permission("read")
+        with self.current_read():
+            lock = self.frappe.get_doc("Company", self.policy.schedule_lock_company(), for_update=True)
+            lock.check_permission("read")
 
     def receptionist_clinics(self, actor):
         return self.policy.receptionist_clinics(actor)
@@ -192,18 +198,19 @@ class AppointmentOperations:
         if start.date() != end.date() or not self.policy.slot_available(appointment, exclude=exclude):
             return False
         # Capacity-one scope, with a current read under the shared lock.
-        conflict = self.frappe.db.sql(
-            """SELECT name FROM `tabPatient Appointment`
-               WHERE appointment_date = %(day)s AND name != %(excluded)s
-                 AND status NOT IN ('Cancelled', 'Closed')
-                 AND (patient = %(patient)s OR practitioner = %(practitioner)s OR service_unit = %(unit)s)
-                 AND appointment_time < %(ends)s
-                 AND ADDTIME(appointment_time, SEC_TO_TIME(duration * 60)) > %(starts)s
-               LIMIT 1 FOR UPDATE""",
-            {"day": start.date(), "excluded": exclude or "", "patient": appointment.patient,
-             "practitioner": appointment.practitioner, "unit": appointment.service_unit,
-             "starts": start.time(), "ends": end.time()},
-        )
+        with self.current_read():
+            conflict = self.frappe.db.sql(
+                """SELECT name FROM `tabPatient Appointment`
+                   WHERE appointment_date = %(day)s AND name != %(excluded)s
+                     AND status NOT IN ('Cancelled', 'Closed')
+                     AND (patient = %(patient)s OR practitioner = %(practitioner)s OR service_unit = %(unit)s)
+                     AND appointment_time < %(ends)s
+                     AND ADDTIME(appointment_time, SEC_TO_TIME(duration * 60)) > %(starts)s
+                   LIMIT 1 FOR UPDATE""",
+                {"day": start.date(), "excluded": exclude or "", "patient": appointment.patient,
+                 "practitioner": appointment.practitioner, "unit": appointment.service_unit,
+                 "starts": start.time(), "ends": end.time()},
+            )
         return not conflict
 
     def schedule_fields(self, proposed):
@@ -254,12 +261,12 @@ class AppointmentOperations:
         return observed
 
 
-def transition_appointment(frappe, policy, **request):
+def transition_appointment(frappe, policy, *, recovery=None, **request):
     """Internal, fail-closed until native route containment is independently verified."""
     actor = frappe.session.user
     if not actor or actor in {"Guest", "Administrator"} or not policy.route_containment_verified():
         raise PermissionError("Scoped appointment routing is unavailable.")
-    return change_appointment(AppointmentOperations(frappe, policy), actor=actor, **request)
+    return change_appointment(AppointmentOperations(frappe, policy, recovery), actor=actor, **request)
 
 
 class ConsultationOperations:

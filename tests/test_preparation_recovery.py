@@ -107,3 +107,25 @@ class TestPreparationRecovery(unittest.TestCase):
                     self.run_preparation(read)
                 read.assert_called_once()
                 self.assertIn("save_point", self.db.rollback.call_args.kwargs)
+
+    def test_appointment_deadlock_replays_only_after_read_only_full_rollback(self):
+        for writes in (0, 1):
+            with self.subTest(writes=writes):
+                self.db.reset_mock()
+                self.db.transaction_writes = writes
+                recovery = PreparationRecovery(self.frappe, "prepare", conflict_codes=(1020, 1213))
+                operation = Mock(side_effect=[conflict(1213), "fresh"])
+
+                def attempt():
+                    with savepoint(self.frappe, recovery), recovery.ownership_read():
+                        return operation()
+
+                if writes:
+                    with self.assertRaises(QueryDeadlockError):
+                        recovery.run(attempt)
+                    operation.assert_called_once()
+                    self.assertIn("save_point", self.db.rollback.call_args.kwargs)
+                else:
+                    self.assertEqual(recovery.run(attempt), "fresh")
+                    self.assertEqual(operation.call_count, 2)
+                    self.db.rollback.assert_called_once_with()

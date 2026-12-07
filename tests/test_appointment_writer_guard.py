@@ -19,7 +19,11 @@ class AppointmentWriterGuardTests(TestCase):
         self.upstream = Mock()
         module = "healthcare.healthcare.doctype.patient_appointment.patient_appointment"
         self.check_in = Mock()
-        self.modules = {module: SimpleNamespace(update_status=self.upstream, check_in_appointment=self.check_in)}
+        self.invoice = Mock()
+        self.fee_validity = Mock()
+        self.modules = {module: SimpleNamespace(update_status=self.upstream, check_in_appointment=self.check_in,
+                                                invoice_appointment=self.invoice,
+                                                update_fee_validity=self.fee_validity)}
 
     def test_authorized_legacy_writer_locks_company_then_current_appointment(self):
         with patch.dict(sys.modules, self.modules):
@@ -106,3 +110,22 @@ class AppointmentWriterGuardTests(TestCase):
         self.frappe.conf["asia_contained_appointment_clinic"] = "clinic"
         appointment.get_doc_before_save.return_value = SimpleNamespace(company="other")
         self.api.guard_appointment_document(appointment, "before_validate")
+
+    def test_contained_clinic_blocks_invoice_and_untrusted_fee_validity_rpc(self):
+        self.frappe.conf["asia_contained_appointment_clinic"] = "clinic"
+        with patch.dict(sys.modules, self.modules):
+            with self.assertRaises(PermissionError):
+                self.api.guarded_invoice_appointment("appointment")
+            with self.assertRaises(PermissionError):
+                self.api.guarded_update_fee_validity({"company": "different-clinic"})
+        self.invoice.assert_not_called()
+        self.fee_validity.assert_not_called()
+        self.current.check_permission.assert_called_once_with("write")
+
+    def test_disabled_containment_preserves_native_billing_routes(self):
+        with patch.dict(sys.modules, self.modules):
+            self.api.guarded_invoice_appointment("appointment", 10, 20)
+            self.api.guarded_update_fee_validity({"name": "appointment"})
+        self.frappe.get_doc.assert_not_called()
+        self.invoice.assert_called_once_with("appointment", discount_percentage=10, discount_amount=20)
+        self.fee_validity.assert_called_once_with({"name": "appointment"})

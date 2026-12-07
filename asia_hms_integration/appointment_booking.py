@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 import frappe
 from frappe.utils import get_datetime, get_system_timezone, now_datetime
 
-from asia_hms_integration.native_initial_release import transition_appointment
+from asia_hms_integration.native_initial_release import PreparationRecovery, transition_appointment
 from asia_hms_integration.scoped_appointment_workflow import Appointment
 
 
@@ -162,7 +162,9 @@ def _window(policy, start):
 
 def _apply(policy, **request):
     try:
-        booked = transition_appointment(frappe, policy, **request)
+        method = "book_appointment" if request["action"] == "book" else "change_booking"
+        recovery = PreparationRecovery(frappe, f"{__name__}.{method}", conflict_codes=(1020, 1213))
+        booked = recovery.run(lambda: transition_appointment(frappe, policy, recovery=recovery, **request))
     except (PermissionError, frappe.DoesNotExistError):
         raise frappe.PermissionError("Appointment booking denied.") from None
     except ValueError:

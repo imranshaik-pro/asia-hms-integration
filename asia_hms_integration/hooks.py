@@ -29,6 +29,10 @@ override_whitelisted_methods = {
         "asia_hms_integration.appointment_writer_guard.guarded_update_status",
     "healthcare.healthcare.doctype.patient_appointment.patient_appointment.check_in_appointment":
         "asia_hms_integration.appointment_writer_guard.guarded_check_in",
+    "healthcare.healthcare.doctype.patient_appointment.patient_appointment.invoice_appointment":
+        "asia_hms_integration.appointment_writer_guard.guarded_invoice_appointment",
+    "healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_fee_validity":
+        "asia_hms_integration.appointment_writer_guard.guarded_update_fee_validity",
 }
 
 doc_events = {

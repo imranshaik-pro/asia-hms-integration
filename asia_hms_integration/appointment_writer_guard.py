@@ -49,3 +49,24 @@ def guarded_check_in(appointment_id: str, practitioner: str | None = None, servi
     _lock_legacy_appointment(appointment_id)
     from healthcare.healthcare.doctype.patient_appointment.patient_appointment import check_in_appointment
     return check_in_appointment(appointment_id, practitioner=practitioner, service_unit=service_unit)
+
+
+
+@frappe.whitelist()
+def guarded_invoice_appointment(appointment_name: str, discount_percentage: float = 0,
+                                discount_amount: float = 0):
+    if frappe.conf.get("asia_contained_appointment_clinic"):
+        _lock_legacy_appointment(appointment_name)
+    from healthcare.healthcare.doctype.patient_appointment.patient_appointment import invoice_appointment
+    return invoice_appointment(appointment_name, discount_percentage=discount_percentage,
+                               discount_amount=discount_amount)
+
+
+@frappe.whitelist()
+def guarded_update_fee_validity(appointment):
+    if frappe.conf.get("asia_contained_appointment_clinic"):
+        # The native RPC accepts unsaved document data. It cannot prove a
+        # persisted appointment and clinic when the containment pilot is active.
+        raise frappe.PermissionError("Fee validity writes are unavailable during appointment containment.")
+    from healthcare.healthcare.doctype.patient_appointment.patient_appointment import update_fee_validity
+    return update_fee_validity(appointment)

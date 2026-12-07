@@ -53,7 +53,15 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
                 for name in names:
                     insert("User Permission", user=user, allow=doctype, for_value=name, apply_to_all_doctypes=1)
         date = getdate(nowdate()) + timedelta(days=1)
+        for provider in practitioner:
+            insert("Practitioner Availability", scope_type="Healthcare Practitioner", scope=provider,
+                   type="Available", start_date=date, end_date=date, start_time="08:00:00",
+                   end_time="17:00:00", service_unit=units[0]).submit()
+        insert("Practitioner Availability", scope_type="Healthcare Practitioner", scope=practitioner[0],
+               type="Unavailable", start_date=date, end_date=date, start_time="14:00:00",
+               end_time="15:00:00", reason="Break").submit()
         frappe.db.commit()
+        print("Stage A appointment checkpoint: native fixture setup committed.", flush=True)
         update_site_config("asia_contained_appointment_clinic", clinic)
         update_site_config("asia_disposable_appointment_booking", {
             "clinic": clinic, "practitioners": practitioner, "units": units, "appointment_type": kind.name,
@@ -75,6 +83,11 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
 
     try:
         before = snapshot()
+        response = book(patients[0], practitioner[0], units[0], "14:15")
+        denial(response, 417, "ValidationError")
+        assert "Practitioner Availability" in response[1].get("_server_messages", "")
+        assert snapshot() == before
+        print("Stage A appointment checkpoint: native unavailable-slot rejection rolled back.", flush=True)
         barrier = Barrier(2, timeout=15)
 
         session_ids = set()
@@ -91,7 +104,19 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
             barrier.wait()
             return book(patients[i], practitioner[0], units[0], token=credentials[i])
 
-        with patch.object(AppointmentOperations, "lock_schedule", record_lock):
+        native_exception = frappe.app.handle_exception
+
+        def report_contention(error):
+            if isinstance(error, frappe.QueryDeadlockError):
+                cause = error.__cause__
+                code = cause.args[0] if cause is not None and cause.args else None
+                allowed = {1020, 1205, 1213}
+                print(f"Stage A appointment deadlock code: {code if code in allowed else 'unknown'}", flush=True)
+            return native_exception(error)
+
+        with patch.object(AppointmentOperations, "lock_schedule", record_lock), patch.object(
+            frappe.app, "handle_exception", report_contention,
+        ):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(compete, (0, 1)))
         for response in results:
@@ -100,6 +125,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
                        "MaximumCapacityError", "OperationalError", "QueryDeadlockError"}
             print(f"Stage A appointment contention response: HTTP {response[0]}, "
                   f"exception={kind_name if kind_name in allowed else 'unreported'}", flush=True)
+        print(f"Stage A booking checkpoint: {len(session_ids)} MariaDB sessions passed the schedule lock.", flush=True)
         assert len(session_ids) == 2
         assert sorted(response[0] for response in results) == [200, 417]
         winner = next(i for i, response in enumerate(results) if response[0] == 200)
@@ -146,6 +172,12 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
                 return current.as_dict(), frappe.get_doc("Event", current.event).as_dict()
 
         prior = saved_state()
+        legacy = "healthcare.healthcare.doctype.patient_appointment.patient_appointment."
+        denial(rpc(site, legacy + "invoice_appointment", auth, appointment_name=result["name"]),
+               403, "PermissionError")
+        denial(rpc(site, legacy + "update_fee_validity", auth,
+                   appointment={"doctype": appointment, "name": result["name"]}), 403, "PermissionError")
+        assert snapshot() == after and saved_state() == prior
         denial(change("reschedule", "10:00", token=credentials[1 - winner]), 403, "PermissionError")
         denial(change("cancel"), 403, "PermissionError")
         assert saved_state() == prior
