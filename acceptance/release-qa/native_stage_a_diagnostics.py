@@ -37,7 +37,7 @@ REASONS = {
 CHECKPOINTS = {
     "consultation": frozenset("""
         setup source tariff role grants native-permissions baseline configuration
-        wrong-company wrong-patient invalid-tariff generic-insert origin-disable origin-denial rollback origin-enable late-rollback
+        unprivileged-actor wrong-company wrong-patient invalid-tariff generic-insert origin-disable origin-denial rollback origin-enable late-rollback
         sequential-create sequential-replay sequential-readback concurrent-baseline
         concurrent-dispatch concurrent-first concurrent-second concurrent-ownership replay
         invoice-readback invoice-line origin-readback neutrality submit unsafe-edit revocation
@@ -47,7 +47,8 @@ CHECKPOINTS = {
         setup schema role actor patient-fixtures grants baseline configuration exact distinct
         review shared-attribute-review sequential-create sequential-replay concurrent-baseline
         concurrent-dispatch concurrent-first concurrent-second forged-insert wrong-clinic late-rollback
-        persistence patient-count decision-count review-state revocation revoked-request final-state cleanup
+        persistence patient-count decision-count review-state supervisor-denial supervisor-rollback supervisor-resolution
+        supervisor-revocation revocation revoked-request final-state cleanup
     """.split()),
 }
 STATE_FIELDS = {

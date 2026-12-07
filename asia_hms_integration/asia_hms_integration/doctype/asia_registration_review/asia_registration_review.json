@@ -1,0 +1,57 @@
+{
+  "doctype": "DocType",
+  "name": "ASIA Registration Review",
+  "module": "ASIA HMS Integration",
+  "field_order": [
+    "source_decision",
+    "clinic",
+    "supervisor",
+    "patient",
+    "reason_code",
+    "reviewed_at"
+  ],
+  "fields": [
+    {
+      "fieldname": "source_decision",
+      "fieldtype": "Link",
+      "label": "Source Decision",
+      "reqd": 1,
+      "options": "ASIA Registration Decision",
+      "unique": 1
+    },
+    {
+      "fieldname": "clinic",
+      "fieldtype": "Link",
+      "label": "Clinic",
+      "reqd": 1,
+      "options": "Company"
+    },
+    {
+      "fieldname": "supervisor",
+      "fieldtype": "Link",
+      "label": "Supervisor",
+      "reqd": 1,
+      "options": "User"
+    },
+    {
+      "fieldname": "patient",
+      "fieldtype": "Link",
+      "label": "Patient",
+      "reqd": 1,
+      "options": "Patient"
+    },
+    {
+      "fieldname": "reason_code",
+      "fieldtype": "Data",
+      "label": "Reason Code",
+      "reqd": 1
+    },
+    {
+      "fieldname": "reviewed_at",
+      "fieldtype": "Datetime",
+      "label": "Reviewed At",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}

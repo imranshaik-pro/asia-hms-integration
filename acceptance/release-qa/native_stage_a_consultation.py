@@ -76,6 +76,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             update_permission_property(doctype, ROLE, 0, "read", value=1)
             update_permission_property(doctype, ROLE, 0, "if_owner", value=1)
         preparer, auth = actor("consultation-preparer", ROLE)
+        _, unprivileged_auth = actor("consultation-unprivileged")
         probe.at("grants")
         probe.require(bool(patient.customer and company.default_receivable_account))
         for doctype, value in (("Company", company.name), ("Patient", patient.name),
@@ -96,8 +97,8 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
                   "rate": "250", "revision": "synthetic-1"}
         update_site_config("asia_consultation_preparation", tariff)
 
-    def prepare(company_id=company.name, encounter=source, patient_id=patient.name, **kwargs):
-        return rpc(site, "asia_hms_integration.consultation_preparation_api.prepare_draft", auth,
+    def prepare(company_id=company.name, encounter=source, patient_id=patient.name, credentials=auth, **kwargs):
+        return rpc(site, "asia_hms_integration.consultation_preparation_api.prepare_draft", credentials,
                    encounter_id=encounter.name, patient_id=patient_id, company=company_id, **kwargs)
 
     def reject_invalid(result):
@@ -129,6 +130,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         return invoice
 
     try:
+        probe.at("unprivileged-actor")
+        probe.deny(prepare(credentials=unprivileged_auth))
+        probe.compare(rollback_state, snapshot())
         probe.at("wrong-company")
         probe.deny(prepare(fixtures.pharmacy))
         probe.at("wrong-patient")

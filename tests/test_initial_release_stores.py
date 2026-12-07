@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from asia_hms_integration.consultation_draft_service import ConsultationDraft
 from asia_hms_integration.initial_release_stores import (
-    ConsultationOrigins, RegistrationIntake, protect_consultation_invoice,
+    ConsultationOrigins, RegistrationIntake, protect_consultation_invoice, record_registration_review,
 )
 from asia_hms_integration.native_initial_release import AppointmentOperations, ConsultationOperations
 from asia_hms_integration.patient_identity_resolution import Identity, Match
@@ -66,6 +66,23 @@ class InitialReleaseStoreTests(unittest.TestCase):
         intake.check_request(*scope, identity, None)
         self.assertEqual(intake.read_decision(*scope), decision)
         document.insert.assert_called_once()
+
+    def test_supervisor_review_is_one_append_and_conflicting_replay_is_denied(self):
+        source = SimpleNamespace(name="decision", clinic="clinic")
+        inserted = Mock()
+        self.frappe.get_doc.side_effect = [MissingDocument(), inserted]
+        args = (self.frappe, source, "supervisor", "patient", "verified-internal-id", "today")
+        record_registration_review(*args)
+        fields = self.frappe.get_doc.call_args.args[0]
+        self.assertEqual(fields["source_decision"], "decision")
+        self.assertEqual(fields["supervisor"], "supervisor")
+        existing = Mock(owner="supervisor", reviewed_at="today")
+        existing.get.side_effect = fields.get
+        self.frappe.get_doc.side_effect = [existing, existing]
+        record_registration_review(*args)
+        with self.assertRaises(PermissionError):
+            record_registration_review(*args[:3], "different-patient", *args[4:])
+        inserted.insert.assert_called_once()
 
     def test_origin_readback_and_exact_actor_audit(self):
         origins = ConsultationOrigins(self.frappe)

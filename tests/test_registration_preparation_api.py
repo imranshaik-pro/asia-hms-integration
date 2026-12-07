@@ -11,6 +11,7 @@ class RegistrationRouteTests(TestCase):
         self.frappe.whitelist.return_value = lambda function: function
         self.frappe.PermissionError = PermissionError
         self.frappe.ValidationError = ValueError
+        self.frappe.DoesNotExistError = LookupError
         self.frappe.conf = {}
         self.frappe.session.user = "reviewer"
         with patch.dict(sys.modules, {
@@ -47,6 +48,54 @@ class RegistrationRouteTests(TestCase):
         self.assertEqual(filters, {"user": "reviewer", "allow": "Patient", "applicable_for": "Patient",
                                    "apply_to_all_doctypes": 0, "for_value": "patient"})
         self.assertFalse(scope.has_patient("reviewer", "other", "patient"))
+
+    def test_supervisor_resolution_is_default_disabled(self):
+        with self.assertRaises(PermissionError):
+            self.route.resolve_existing_identity("clinic", "a" * 64, "patient", "Synthetic", "2000-01-01")
+        self.frappe.db.savepoint.assert_not_called()
+
+    def test_supervisor_resolution_requires_scope_fingerprint_and_separation(self):
+        from datetime import date
+        route = self.route
+        self.frappe.session.user = "supervisor"
+        config = {"clinic": "clinic", "signing_key": "11" * 32, "allow_supervisor_resolution": True}
+        self.frappe.conf["asia_registration_preparation"] = config
+        self.frappe.db.table_exists.return_value = True
+        company, decision, patient = Mock(), Mock(), Mock()
+        decision.clinic, decision.actor, decision.owner = "clinic", "intake", "intake"
+        decision.decided_at, decision.decision, decision.review_state = "today", "review", "Pending"
+        decision.reason_code, decision.patient, decision.request_id = "possible-duplicate", None, "1" * 32
+        identity = route.Identity("Synthetic", date(2000, 1, 1))
+        decision.request_fingerprint = route.registration_fingerprint(
+            bytes.fromhex(config["signing_key"]), "intake", "clinic", decision.request_id, identity, None,
+        )
+        patient.name, patient.patient_name, patient.dob = "patient", "Synthetic", date(2000, 1, 1)
+        args = ("clinic", "a" * 64, "patient", "Synthetic", "2000-01-01")
+        with patch.object(route, "RegistrationScope") as scope, patch.object(
+                route, "record_registration_review") as record:
+            scope.return_value.can_supervise.return_value = True
+            scope.return_value.has_patient.return_value = True
+            self.frappe.get_doc.side_effect = [company, decision, patient]
+            self.assertEqual(route.resolve_existing_identity(*args), {
+                "action": "existing", "patient_id": "patient",
+            })
+            record.assert_called_once_with(self.frappe, decision, "supervisor", "patient",
+                                           "verified-internal-id", None)
+            company.check_permission.assert_called_once_with("read")
+            decision.check_permission.assert_called_once_with("read")
+            patient.check_permission.assert_called_once_with("read")
+            record.reset_mock()
+            for condition in ("revoked", "self-review", "wrong-fingerprint", "wrong-patient"):
+                with self.subTest(condition=condition):
+                    scope.return_value.can_supervise.return_value = condition != "revoked"
+                    self.frappe.session.user = "intake" if condition == "self-review" else "supervisor"
+                    self.frappe.get_doc.side_effect = [company, decision, patient]
+                    patient.dob = date(2001 if condition == "wrong-patient" else 2000, 1, 1)
+                    input_args = (*args[:3], "Other", args[-1]) if condition == "wrong-fingerprint" else args
+                    with self.assertRaises(PermissionError):
+                        route.resolve_existing_identity(*input_args)
+            record.assert_not_called()
+            self.assertEqual(self.frappe.db.rollback.call_count, 4)
 
     def test_consultation_hook_preserves_pharmacy_registration_and_skips_absent_schema(self):
         from asia_hms_integration.hooks import doc_events

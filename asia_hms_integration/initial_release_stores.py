@@ -13,6 +13,7 @@ from asia_hms_integration.patient_identity_resolution import Match
 
 REGISTRATION = "ASIA Registration Decision"
 ORIGIN = "ASIA Consultation Origin"
+REVIEW = "ASIA Registration Review"
 
 
 def _json(value):
@@ -21,6 +22,11 @@ def _json(value):
 
 def _key(*parts):
     return hashlib.sha256(_json(parts).encode()).hexdigest()
+
+
+def registration_fingerprint(key, actor, clinic, request_id, identity, confirmed_internal_id):
+    material = _json((actor, clinic, request_id, asdict(identity), confirmed_internal_id)).encode()
+    return hmac.digest(key, material, "sha256").hex()
 
 
 def _current(frappe, doctype, key):
@@ -56,8 +62,8 @@ class RegistrationIntake:
     def check_request(self, actor, clinic, request_id, identity, confirmed_internal_id):
         self.checked = None
         key = _key(actor, clinic, request_id)
-        material = _json((actor, clinic, request_id, asdict(identity), confirmed_internal_id)).encode()
-        signature = hmac.digest(self.identity_key, material, "sha256").hex()
+        signature = registration_fingerprint(self.identity_key, actor, clinic, request_id, identity,
+                                             confirmed_internal_id)
         current = _current(self.frappe, REGISTRATION, key)
         if current is not None and (
             (current.actor, current.clinic, current.request_id) != (actor, clinic, request_id)
@@ -96,6 +102,20 @@ class RegistrationIntake:
             "review_state": "Pending" if decision.action == "review" else "Not Required",
             "decided_at": audit["occurred_at"],
         }, key)
+
+
+def record_registration_review(frappe, decision, actor, patient, reason, timestamp):
+    """Append a single immutable resolution, without updating the original decision."""
+    key = _key(REVIEW, decision.name)
+    fields = {"source_decision": decision.name, "clinic": decision.clinic, "supervisor": actor,
+              "patient": patient, "reason_code": reason}
+    existing = _current(frappe, REVIEW, key)
+    if existing is not None:
+        if (any(existing.get(field) != value for field, value in fields.items())
+                or existing.owner != actor or not existing.reviewed_at):
+            raise PermissionError("Registration review requires reconciliation.")
+        return
+    _insert(frappe, {"doctype": REVIEW, **fields, "reviewed_at": timestamp}, key)
 
 
 def _decode(raw):
