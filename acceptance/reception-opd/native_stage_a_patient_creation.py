@@ -2,10 +2,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
+from frappe.core.doctype.data_import.importer import Importer
 from frappe.installer import update_site_config
 from frappe.permissions import add_permission, update_permission_property
 
@@ -80,7 +82,34 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             "dob": "2001-02-03", "sex": sex,
         }), 403, "PermissionError")
         with site_connection(site):
+            fields = frappe._dict(first_name="ASIA CI Patient Import Guard", sex=sex, dob="2001-02-03")
+            import_context = SimpleNamespace(
+                doctype="Patient", _uses_tree_aliases=False,
+                data_import=frappe.new_doc("Data Import"),
+            )
+            frappe.set_user(registrar)
+            try:
+                assert frappe.has_permission("Patient", "create")
+                try:
+                    Importer.insert_record(import_context, fields)
+                except frappe.PermissionError as error:
+                    assert str(error) == "Patient identity writes require the guarded registration pilot."
+                else:
+                    raise AssertionError("The native importer escaped the Patient creation guard.")
+            finally:
+                frappe.set_user("Administrator")
+                frappe.db.rollback()
+
+            try:
+                insert("Patient", **fields)
+            except frappe.PermissionError as error:
+                assert str(error) == "Patient identity writes require the guarded registration pilot."
+            else:
+                raise AssertionError("The internal Patient writer escaped the creation guard.")
+            finally:
+                frappe.db.rollback()
             assert state() == baseline and audit_state() == audit_baseline
+            print("PASS partial REG-02: native import writer and internal ORM insertion denied.", flush=True)
             member = frappe.db.get_value(ROSTER, {"clinic": clinic, "patient": fixtures.patient}, "name")
             assert member
             membership = frappe.get_doc(ROSTER, member)

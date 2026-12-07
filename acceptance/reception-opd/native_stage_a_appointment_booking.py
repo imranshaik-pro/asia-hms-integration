@@ -2,6 +2,7 @@
 
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from threading import Barrier, Lock
 from unittest.mock import patch
@@ -12,10 +13,10 @@ from frappe.permissions import add_permission, update_permission_property
 from frappe.utils import getdate, nowdate
 
 from asia_hms_integration.appointment_booking import ROLE, BookingPolicy
-from asia_hms_integration.native_initial_release import AppointmentOperations
+from asia_hms_integration.native_initial_release import AppointmentOperations, PreparationRecovery
 
 
-def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
+def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_independent_cases):
     clinic = fixtures.clinic
     unit_kind = "Healthcare Service Unit"
     appointment = "Patient Appointment"
@@ -81,13 +82,15 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
     def denial(result, status, error):
         assert (result[0], result[1].get("exc_type")) == (status, error)
 
-    try:
+    def unavailable_slot():
         before = snapshot()
         response = book(patients[0], practitioner[0], units[0], "14:15")
         denial(response, 417, "ValidationError")
         assert "Practitioner Availability" in response[1].get("_server_messages", "")
         assert snapshot() == before
         print("Stage A appointment checkpoint: native unavailable-slot rejection rolled back.", flush=True)
+    def contention():
+        before = snapshot()
         barrier = Barrier(2, timeout=15)
 
         session_ids = set()
@@ -102,7 +105,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
 
         def compete(i):
             barrier.wait()
-            return book(patients[i], practitioner[0], units[0], token=credentials[i])
+            return book(patients[i], practitioner[0], units[0], "08:00", token=credentials[i])
 
         native_exception = frappe.app.handle_exception
 
@@ -114,8 +117,45 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
                 print(f"Stage A appointment deadlock code: {code if code in allowed else 'unknown'}", flush=True)
             return native_exception(error)
 
-        with patch.object(AppointmentOperations, "lock_schedule", record_lock), patch.object(
-            frappe.app, "handle_exception", report_contention,
+        native_read = AppointmentOperations.current_read
+        native_replay = PreparationRecovery.run
+
+        @contextmanager
+        def report_current_read(operations):
+            with native_read(operations):
+                try:
+                    yield
+                except frappe.QueryDeadlockError as error:
+                    cause = error.__cause__
+                    code = cause.args[0] if cause is not None and cause.args else None
+                    recovery = operations.recovery
+                    zero_writes = frappe.db.transaction_writes == 0
+                    eligible = bool(recovery and recovery.enabled and recovery.can_rollback()
+                                    and code in recovery.conflict_codes)
+                    print("Stage A appointment current-read conflict: "
+                          f"code={code if code in {1020, 1205, 1213} else 'unknown'}, "
+                          f"zero_writes={zero_writes}, eligible={eligible}", flush=True)
+                    raise
+
+        def report_replay(recovery, attempt):
+            attempts = 0
+
+            def run_attempt():
+                nonlocal attempts
+                attempts += 1
+                try:
+                    return attempt()
+                finally:
+                    if attempts == 2:
+                        print("Stage A appointment fresh replay reached its outcome after full rollback.", flush=True)
+
+            return native_replay(recovery, run_attempt)
+
+        with (
+            patch.object(AppointmentOperations, "lock_schedule", record_lock),
+            patch.object(AppointmentOperations, "current_read", report_current_read),
+            patch.object(PreparationRecovery, "run", report_replay),
+            patch.object(frappe.app, "handle_exception", report_contention),
         ):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 results = list(pool.map(compete, (0, 1)))
@@ -141,9 +181,25 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
         after = snapshot()
         assert after[0] == tuple(count + (i < 3) for i, count in enumerate(before[0]))
         assert after[1] == before[1]
-        denial(book(patients[winner], practitioner[1], units[1], "09:05"), 417, "ValidationError")
-        denial(book(patients[1 - winner], practitioner[0], units[1], "09:05"), 417, "ValidationError")
-        denial(book(patients[1 - winner], practitioner[1], units[0], "09:05"), 417, "ValidationError")
+        denial(book(patients[winner], practitioner[1], units[1], "08:05"), 417, "ValidationError")
+        denial(book(patients[1 - winner], practitioner[0], units[1], "08:05"), 417, "ValidationError")
+        denial(book(patients[1 - winner], practitioner[1], units[0], "08:05"), 417, "ValidationError")
+        assert snapshot() == after
+        print("PASS partial APT-02: capacity-one and three native overlap controls.", flush=True)
+
+    def lifecycle():
+        before = snapshot()
+        winner = 0
+        user, auth = users[winner], credentials[winner]
+        result = message(book(patients[winner], practitioner[0], units[0], token=auth),
+                         "independent lifecycle booking")
+        with connection(site):
+            persisted = frappe.get_doc(appointment, result["name"])
+            assert (persisted.owner, persisted.duration, persisted.docstatus) == (user, 15, 0)
+            assert frappe.db.exists("Event", persisted.event)
+        after = snapshot()
+        assert after[0] == tuple(count + (i < 3) for i, count in enumerate(before[0]))
+        assert after[1] == before[1]
         denial(book(patients[0], practitioner[0], units[0], token=outsider), 403, "PermissionError")
         denial(book(patients[0], practitioner[0], units[0], company=fixtures.pharmacy), 403, "PermissionError")
         denial(rpc(site, "frappe.client.insert", auth, doc={
@@ -234,7 +290,14 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory):
         denial(book(patients[0], practitioner[0], units[1], "10:00", token=auth), 403, "PermissionError")
         denial(change("reschedule", "12:00", name=replacement["name"]), 403, "PermissionError")
         assert snapshot() == revoked
-        print("PASS partial APT-01/02/03: two MariaDB sessions, booking, reschedule, check-in and rollback.", flush=True)
+        print("PASS partial APT-01/03: booking, reschedule, check-in and rollback.", flush=True)
+
+    try:
+        run_independent_cases((
+            ("APT-01 unavailable slot", unavailable_slot),
+            ("APT-02 contention", contention),
+            ("APT-01/03 lifecycle", lifecycle),
+        ))
     finally:
         with connection(site):
             update_site_config("asia_disposable_appointment_booking", None)

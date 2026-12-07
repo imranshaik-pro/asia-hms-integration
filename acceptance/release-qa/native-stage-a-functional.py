@@ -241,7 +241,7 @@ def run_independent_cases(cases):
             kind = "AssertionError" if isinstance(exc, AssertionError) else type(exc).__name__
             allowed = {
                 "AssertionError", "AttributeError", "LinkExistsError", "PermissionError",
-                "RuntimeError", "TypeError", "ValidationError",
+                "RuntimeError", "TypeError", "ValidationError", "QueryDeadlockError",
             }
             failures.append(f"{label}: {kind if kind in allowed else 'unexpected exception'}")
             print(f"FAIL independent Stage A scenario {failures[-1]}", flush=True)
@@ -252,7 +252,8 @@ def run_independent_cases(cases):
                 fixture_files = {"native_stage_a_opd_signed_handoff.py", "native_stage_a_stock_edges.py",
                                  "native_stage_a_opd_cancel.py", "native-stage-a-functional.py",
                                   "native_stage_a_ipd_admission.py", "native_stage_a_lab_order_denial.py",
-                                 "native_stage_a_identity_decision.py", "native_stage_a_consultation.py"}
+                                 "native_stage_a_identity_decision.py", "native_stage_a_consultation.py",
+                                  "native_stage_a_appointment_booking.py", "native_stage_a_patient_creation.py"}
                 if module.startswith(("frappe.", "erpnext.", "healthcare.", "asia_hms_integration.")):
                     locations.append(f"{module}.{frame.f_code.co_name}:{line}")
                 elif filename in fixture_files:
@@ -648,7 +649,7 @@ def run(site, deadlock_signal):
         ("OPD-01", partial(signed_handoff["run"], site, fixtures, site_connection, insert,
                            actor, rpc_request, required_message, inventory)),
         ("APT-01/02 booking", partial(appointment_booking["run"], site, fixtures, site_connection,
-                                      insert, actor, rpc_request, required_message, inventory)),
+                                      insert, actor, rpc_request, required_message, inventory, run_independent_cases)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
         ("REG-02 preparation", partial(identity_decision["run"], site, fixtures, site_connection, insert,
