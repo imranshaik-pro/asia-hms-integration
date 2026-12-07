@@ -19,6 +19,23 @@ class Appointment:
     name: str | None = None
 
 
+def slot_conflicts(proposed, active, *, capacity, exclude=None):
+    """Check overlapping active bookings under the caller's shared schedule lock."""
+    if type(capacity) is not int or capacity < 1:
+        raise ValueError("Appointment capacity must be a positive integer.")
+    shared = 0
+    for other in active:
+        if other.name == exclude or other.status == "Cancelled":
+            continue
+        if not (other.start < proposed.end and proposed.start < other.end):
+            continue
+        if other.patient == proposed.patient or other.practitioner == proposed.practitioner:
+            return True
+        if other.service_unit == proposed.service_unit:
+            shared += 1
+    return shared >= capacity
+
+
 def change_appointment(store, *, actor, action, name=None, booking=None, window=None, reason=None):
     """Use current reads and a shared schedule lock before every native transition.
 

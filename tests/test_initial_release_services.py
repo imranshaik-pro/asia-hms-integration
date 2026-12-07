@@ -1,4 +1,4 @@
-﻿from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -9,7 +9,7 @@ import unittest
 
 from asia_hms_integration.consultation_draft_service import prepare_consultation_draft
 from asia_hms_integration.patient_identity_resolution import Identity, PatientCandidate, identity_audit, match_patient
-from asia_hms_integration.scoped_appointment_workflow import Appointment, change_appointment
+from asia_hms_integration.scoped_appointment_workflow import Appointment, change_appointment, slot_conflicts
 
 
 class IdentityTests(unittest.TestCase):
@@ -73,12 +73,7 @@ class AppointmentStore:
         return clinic == "clinic" and practitioner == "p" and unit == "u" and patient in {"one", "two"}
 
     def slot_available(self, appointment, *, exclude):
-        return not any(
-            other.name != exclude and other.status != "Cancelled"
-            and other.practitioner == appointment.practitioner
-            and other.start < appointment.end and appointment.start < other.end
-            for other in self.appointments.values()
-        )
+        return not slot_conflicts(appointment, self.appointments.values(), capacity=1, exclude=exclude)
 
     def has_dependencies(self, appointment):
         return appointment.name in self.dependencies
@@ -93,6 +88,19 @@ class AppointmentStore:
 
 
 class AppointmentTests(unittest.TestCase):
+    def test_overlap_protects_patient_practitioner_and_service_capacity(self):
+        other = replace(self.slot, name="existing")
+        for booking in (
+            replace(self.slot, service_unit="another", practitioner="another"),
+            replace(self.slot, patient="another", service_unit="another"),
+            replace(self.slot, patient="another", practitioner="another"),
+        ):
+            self.assertTrue(slot_conflicts(booking, [other], capacity=1))
+        shared_unit = replace(self.slot, patient="another", practitioner="another")
+        self.assertFalse(slot_conflicts(shared_unit, [other], capacity=2))
+        self.assertFalse(slot_conflicts(self.slot, [other], capacity=1, exclude=other.name))
+        self.assertFalse(slot_conflicts(self.slot, [replace(other, status="Cancelled")], capacity=1))
+
     def setUp(self):
         self.store = AppointmentStore()
         start = datetime(2026, 1, 1, 10, tzinfo=timezone.utc)

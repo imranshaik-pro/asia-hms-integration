@@ -29,11 +29,11 @@ class ClinicianReviewTests(TestCase):
         with patch.object(self.api, "_current", side_effect=[None, None, review, None]) as read, patch.object(
             self.api, "_insert",
         ) as append:
-            self.assertEqual(self.api.record_review("encounter", "review"),
+            self.assertEqual(self.api.record_review("encounter", "review", "linked-medication"),
                              {"state": "reviewed", "cancellation_allowed": False})
             self.frappe.get_doc.side_effect = [self.company, self.encounter]
             self.frappe.db.get_value.side_effect = [1, "physician-role", "clinician", "linked-order"]
-            self.assertEqual(self.api.record_review("encounter", "escalate"),
+            self.assertEqual(self.api.record_review("encounter", "escalate", "pharmacy-reconciliation"),
                              {"state": "escalated", "cancellation_allowed": False})
             self.assertEqual([call.args[1]["action"] for call in append.call_args_list],
                              ["review", "escalate"])
@@ -51,13 +51,40 @@ class ClinicianReviewTests(TestCase):
                 self.frappe.get_doc.side_effect = [self.company, self.encounter]
                 self.frappe.db.get_value.side_effect = [enabled, "physician-role", practitioner_user]
                 with patch.object(self.api, "_insert") as append, self.assertRaises(PermissionError):
-                    self.api.record_review("encounter", "review")
+                    self.api.record_review("encounter", "review", "linked-medication")
                 append.assert_not_called()
 
     def test_escalation_without_review_denies_and_rolls_back(self):
         with patch.object(self.api, "_current", return_value=None), patch.object(
             self.api, "_insert",
         ) as append, self.assertRaises(ValueError):
-            self.api.record_review("encounter", "escalate")
+            self.api.record_review("encounter", "escalate", "pharmacy-reconciliation")
         append.assert_not_called()
         self.assertTrue(self.frappe.db.rollback.call_args.kwargs.get("save_point"))
+
+
+    def test_reason_is_required_and_exact_replay_cannot_replace_it(self):
+        review = SimpleNamespace(owner="clinician", clinician="clinician", clinic="clinic",
+                                 encounter="encounter", action="review", recorded_at="now",
+                                 reason="linked-medication")
+        with patch.object(self.api, "_current", side_effect=[review, None, review, None]), patch.object(
+            self.api, "_insert",
+        ) as append:
+            with self.assertRaises(ValueError):
+                self.api.record_review("encounter", "review")
+            self.assertEqual(self.api.record_review("encounter", "review", "linked-medication")["state"],
+                             "reviewed")
+            self.frappe.get_doc.side_effect = [self.company, self.encounter]
+            self.frappe.db.get_value.side_effect = [1, "physician-role", "clinician", "linked-order"]
+            with self.assertRaises(ValueError):
+                self.api.record_review("encounter", "review", "fulfillment-uncertain")
+            append.assert_not_called()
+
+    def test_audit_write_failure_rolls_back_without_changing_encounter(self):
+        with patch.object(self.api, "_current", return_value=None), patch.object(
+            self.api, "_insert", side_effect=RuntimeError("audit write failed"),
+        ), self.assertRaisesRegex(RuntimeError, "audit write failed"):
+            self.api.record_review("encounter", "review", "linked-medication")
+        self.assertTrue(self.frappe.db.rollback.call_args.kwargs.get("save_point"))
+        self.encounter.save.assert_not_called()
+        self.encounter.cancel.assert_not_called()

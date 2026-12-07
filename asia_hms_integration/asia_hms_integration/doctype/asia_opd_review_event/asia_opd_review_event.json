@@ -7,6 +7,7 @@
     "clinic",
     "clinician",
     "action",
+    "reason",
     "recorded_at"
   ],
   "fields": [
@@ -37,6 +38,13 @@
       "fieldtype": "Select",
       "reqd": 1,
       "options": "review\nescalate"
+    },
+    {
+      "fieldname": "reason",
+      "label": "Reason",
+      "fieldtype": "Select",
+      "reqd": 1,
+      "options": "linked-medication\nfulfillment-uncertain\npharmacy-reconciliation\nclinical-policy-review"
     },
     {
       "fieldname": "recorded_at",

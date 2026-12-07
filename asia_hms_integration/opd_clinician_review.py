@@ -8,6 +8,10 @@ from asia_hms_integration.native_initial_release import savepoint
 
 
 EVENT = "ASIA OPD Review Event"
+REASONS = {
+    "review": ("linked-medication", "fulfillment-uncertain"),
+    "escalate": ("pharmacy-reconciliation", "clinical-policy-review"),
+}
 
 
 def _review_key(encounter_id, action):
@@ -15,7 +19,7 @@ def _review_key(encounter_id, action):
 
 
 @frappe.whitelist(methods=["POST"])
-def record_review(encounter_id, action):
+def record_review(encounter_id, action, reason=None):
     """Record a clinician-owned review or escalation without clinical mutation."""
     config = frappe.conf.get("asia_opd_clinician_review")
     actor = frappe.session.user
@@ -24,7 +28,8 @@ def record_review(encounter_id, action):
             or not frappe.db.table_exists(EVENT)):
         raise frappe.PermissionError("Clinical review is disabled.")
     if (type(encounter_id) is not str or not encounter_id.strip() or len(encounter_id) > 140
-            or action not in ("review", "escalate")):
+            or type(action) is not str or action not in REASONS
+            or type(reason) is not str or reason not in REASONS[action]):
         raise frappe.ValidationError("Invalid clinical review request.")
 
     clinic = config["clinic"]
@@ -66,9 +71,13 @@ def record_review(encounter_id, action):
                 or escalation.action != "escalate" or not escalation.recorded_at
             ):
                 raise PermissionError
-            if (action == "review" and review is None) or (action == "escalate" and escalation is None):
+            existing = review if action == "review" else escalation
+            if existing is not None and existing.reason != reason:
+                raise frappe.ValidationError("A recorded clinical reason cannot be changed.")
+            if existing is None:
                 _insert(frappe, {"doctype": EVENT, "encounter": encounter_id, "clinic": clinic,
-                                 "clinician": actor, "action": action, "recorded_at": now_datetime()},
+                                 "clinician": actor, "action": action, "reason": reason,
+                                 "recorded_at": now_datetime()},
                         _review_key(encounter_id, action))
             state = "escalated" if action == "escalate" or escalation is not None else "reviewed"
     except (PermissionError, frappe.PermissionError, frappe.DoesNotExistError):
