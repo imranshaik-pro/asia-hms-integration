@@ -17,7 +17,7 @@ restore_site="phase2b-${GITHUB_RUN_ID}-restore.test"
 
 cd "$source_tree"
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-python -I -B -S acceptance/release-qa/run-r22-regression.py
+python -I -B -S acceptance/release-qa/run-r23-regression.py
 mkdir "$scratch/asia_hms_integration"
 git archive HEAD | tar -x -C "$scratch/asia_hms_integration"
 test ! -e "$scratch/asia_hms_integration/asia_hms_integration/invoice_draft.py.bak-before-admin-switch-removal"

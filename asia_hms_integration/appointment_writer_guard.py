@@ -1,4 +1,4 @@
-"""Contain Marley's direct status RPC before it reaches a database write."""
+"""Authorize Marley appointment RPCs before they reach their native writers."""
 
 import frappe
 
@@ -21,8 +21,7 @@ def guard_appointment_document(document, method, *args, **kwargs):
     raise frappe.PermissionError("Use the clinic-scoped appointment operation.")
 
 
-@frappe.whitelist()
-def guarded_update_status(appointment_id: str, status: str):
+def _lock_legacy_appointment(appointment_id):
     actor = frappe.session.user
     if not actor or actor == "Guest":
         raise frappe.PermissionError("Appointment write is not authorized.")
@@ -36,5 +35,17 @@ def guarded_update_status(appointment_id: str, status: str):
     if current.company == frappe.conf.get("asia_contained_appointment_clinic"):
         raise frappe.PermissionError("Use the clinic-scoped appointment operation.")
 
+
+
+@frappe.whitelist()
+def guarded_update_status(appointment_id: str, status: str):
+    _lock_legacy_appointment(appointment_id)
     from healthcare.healthcare.doctype.patient_appointment.patient_appointment import update_status
     return update_status(appointment_id, status)
+
+
+@frappe.whitelist()
+def guarded_check_in(appointment_id: str, practitioner: str | None = None, service_unit: str | None = None):
+    _lock_legacy_appointment(appointment_id)
+    from healthcare.healthcare.doctype.patient_appointment.patient_appointment import check_in_appointment
+    return check_in_appointment(appointment_id, practitioner=practitioner, service_unit=service_unit)

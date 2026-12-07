@@ -1,0 +1,49 @@
+{
+  "doctype": "DocType",
+  "name": "ASIA OPD Review Event",
+  "module": "ASIA HMS Integration",
+  "field_order": [
+    "encounter",
+    "clinic",
+    "clinician",
+    "action",
+    "recorded_at"
+  ],
+  "fields": [
+    {
+      "fieldname": "encounter",
+      "label": "Encounter",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Patient Encounter"
+    },
+    {
+      "fieldname": "clinic",
+      "label": "Clinic",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "Company"
+    },
+    {
+      "fieldname": "clinician",
+      "label": "Clinician",
+      "fieldtype": "Link",
+      "reqd": 1,
+      "options": "User"
+    },
+    {
+      "fieldname": "action",
+      "label": "Action",
+      "fieldtype": "Select",
+      "reqd": 1,
+      "options": "review\nescalate"
+    },
+    {
+      "fieldname": "recorded_at",
+      "label": "Recorded At",
+      "fieldtype": "Datetime",
+      "reqd": 1
+    }
+  ],
+  "permissions": []
+}

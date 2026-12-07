@@ -27,6 +27,8 @@ _PATIENT_CREATION_GUARD = "asia_hms_integration.registration_creation.guard_pati
 override_whitelisted_methods = {
     "healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status":
         "asia_hms_integration.appointment_writer_guard.guarded_update_status",
+    "healthcare.healthcare.doctype.patient_appointment.patient_appointment.check_in_appointment":
+        "asia_hms_integration.appointment_writer_guard.guarded_check_in",
 }
 
 doc_events = {

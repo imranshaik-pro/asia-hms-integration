@@ -58,6 +58,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
                       and sequential_source.patient == source.patient and not sequential_source.get("inpatient_record"))
         probe.require(all(not frappe.db.exists(ORIGIN, {"encounter": doc.name})
                           for doc in (source, sequential_source)))
+        unsigned = insert("Patient Encounter", patient=source.patient, practitioner=source.practitioner,
+                          company=source.company, encounter_date=source.encounter_date)
+        probe.require(unsigned.docstatus == 0 and not unsigned.inpatient_record)
         patient = frappe.get_doc("Patient", source.patient)
         company = frappe.get_doc("Company", fixtures.clinic)
         probe.require(source.docstatus == 1 and source.company == company.name and not source.get("inpatient_record"))
@@ -81,6 +84,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.require(bool(patient.customer and company.default_receivable_account))
         for doctype, value in (("Company", company.name), ("Patient", patient.name),
                                ("Patient Encounter", source.name), ("Patient Encounter", sequential_source.name),
+                               ("Patient Encounter", unsigned.name),
                                ("Customer", patient.customer),
                                ("Account", company.default_receivable_account), ("Item", item.name), ("Item", stock_item.name)):
             insert("User Permission", user=preparer, allow=doctype, for_value=value,
@@ -135,6 +139,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.compare(rollback_state, snapshot())
         probe.at("wrong-company")
         probe.deny(prepare(fixtures.pharmacy))
+        probe.at("unsigned-source")
+        reject_invalid(prepare(encounter=unsigned))
+        probe.compare(rollback_state, snapshot())
         probe.at("wrong-patient")
         reject_invalid(prepare(patient_id="ASIA-SYNTHETIC-NOT-THE-SOURCE"))
         probe.compare(rollback_state, snapshot())

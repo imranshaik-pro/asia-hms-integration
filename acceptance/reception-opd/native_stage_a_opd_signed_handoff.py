@@ -183,6 +183,8 @@ def run(site, fixtures, site_connection, insert, actor, rpc_request, required_me
         for method, fields in (
             ("healthcare.healthcare.doctype.patient_appointment.patient_appointment.update_status",
              {"appointment_id": appointment["name"], "status": "Checked In"}),
+            ("healthcare.healthcare.doctype.patient_appointment.patient_appointment.check_in_appointment",
+             {"appointment_id": appointment["name"]}),
             ("frappe.client.set_value", {"doctype": APPOINTMENT, "name": appointment["name"],
                                          "fieldname": "status", "value": "Checked In"}),
         ):

@@ -18,7 +18,8 @@ class AppointmentWriterGuardTests(TestCase):
         self.frappe.get_doc.side_effect = [self.old, Mock(), self.current]
         self.upstream = Mock()
         module = "healthcare.healthcare.doctype.patient_appointment.patient_appointment"
-        self.modules = {module: SimpleNamespace(update_status=self.upstream)}
+        self.check_in = Mock()
+        self.modules = {module: SimpleNamespace(update_status=self.upstream, check_in_appointment=self.check_in)}
 
     def test_authorized_legacy_writer_locks_company_then_current_appointment(self):
         with patch.dict(sys.modules, self.modules):
@@ -36,6 +37,24 @@ class AppointmentWriterGuardTests(TestCase):
         with patch.dict(sys.modules, self.modules), self.assertRaises(PermissionError):
             self.api.guarded_update_status("appointment", "Cancelled")
         self.upstream.assert_not_called()
+
+    def test_legacy_check_in_delegates_only_after_current_write_authorization(self):
+        with patch.dict(sys.modules, self.modules):
+            self.api.guarded_check_in("appointment", practitioner="practitioner", service_unit="unit")
+        self.current.check_permission.assert_called_once_with("write")
+        self.assertEqual(self.frappe.get_doc.call_args_list[1].args, ("Company", "clinic"))
+        self.assertEqual(self.frappe.get_doc.call_args_list[2].args, ("Patient Appointment", "appointment"))
+        self.check_in.assert_called_once_with("appointment", practitioner="practitioner", service_unit="unit")
+
+    def test_contained_and_revoked_check_in_never_reaches_native_writer(self):
+        for contained in (True, False):
+            with self.subTest(contained=contained):
+                self.frappe.get_doc.side_effect = [self.old, Mock(), self.current]
+                self.frappe.conf["asia_contained_appointment_clinic"] = "clinic" if contained else "other"
+                self.current.check_permission.side_effect = None if contained else PermissionError()
+                with patch.dict(sys.modules, self.modules), self.assertRaises(PermissionError):
+                    self.api.guarded_check_in("appointment")
+        self.check_in.assert_not_called()
 
     def test_current_permission_revocation_or_company_change_denies_write(self):
         for changed in (False, True):
