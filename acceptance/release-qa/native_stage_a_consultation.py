@@ -81,6 +81,8 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             update_permission_property(doctype, ROLE, 0, "if_owner", value=1)
         preparer, auth = actor("consultation-preparer", ROLE)
         _, unprivileged_auth = actor("consultation-unprivileged")
+        peer, peer_auth = actor("consultation-authorized-peer", ROLE)
+        _, unscoped_auth = actor("consultation-unscoped-preparer", ROLE)
         probe.at("grants")
         probe.require(bool(patient.customer and company.default_receivable_account))
         for doctype, value in (("Company", company.name), ("Patient", patient.name),
@@ -88,8 +90,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
                                ("Patient Encounter", unsigned.name),
                                ("Customer", patient.customer),
                                ("Account", company.default_receivable_account), ("Item", item.name), ("Item", stock_item.name)):
-            insert("User Permission", user=preparer, allow=doctype, for_value=value,
-                   apply_to_all_doctypes=0, applicable_for=doctype)
+            for user in (preparer, peer):
+                insert("User Permission", user=user, allow=doctype, for_value=value,
+                       apply_to_all_doctypes=0, applicable_for=doctype)
         probe.at("baseline")
         rollback_state = state()
         probe.baseline = rollback_state
@@ -138,8 +141,12 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.at("unprivileged-actor")
         probe.deny(prepare(credentials=unprivileged_auth))
         probe.compare(rollback_state, snapshot())
+        probe.at("missing-company-grant")
+        probe.deny(prepare(credentials=unscoped_auth))
+        probe.compare(rollback_state, snapshot())
         probe.at("wrong-company")
         probe.deny(prepare(fixtures.pharmacy))
+        probe.compare(rollback_state, snapshot())
         probe.at("unsigned-source")
         reject_invalid(prepare(encounter=unsigned))
         probe.compare(rollback_state, snapshot())
@@ -232,6 +239,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
                 probe.require(current[key] == contention_state[key])
             payload = frappe.as_json(invoice.as_dict())
             denial_baseline = current
+        probe.at("peer-owned-draft-denial")
+        probe.deny(prepare(credentials=peer_auth))
+        probe.compare(denial_baseline, snapshot())
         probe.at("submit")
         probe.deny(rpc(site, "frappe.client.submit", auth, doc=payload))
         probe.at("unsafe-edit")
