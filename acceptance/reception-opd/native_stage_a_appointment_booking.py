@@ -85,7 +85,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
     def snapshot():
         with connection(site):
             tables = ("Patient Appointment", "Event", "Comment", "Patient Encounter",
-                      "Sales Invoice", "Sales Invoice Item", "GL Entry", "Payment Ledger Entry")
+                      "Sales Invoice", "Sales Invoice Item", "GL Entry", "Payment Ledger Entry", "ASIA Rx Handoff")
             return tuple(frappe.db.count(table) for table in tables), inventory()
 
     def denial(result, status, error):
@@ -270,6 +270,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         assert snapshot() == after and saved_state() == prior
         denial(change("reschedule", "10:00", token=credentials[1 - winner]), 403, "PermissionError")
         denial(change("cancel"), 403, "PermissionError")
+        denial(change("check-in", token=credentials[1 - winner]), 403, "PermissionError")
         assert saved_state() == prior
 
         injected = False
@@ -298,6 +299,7 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
         assert replacement["name"] != result["name"]
         capacity_denial(book(patients[winner], practitioner[0], units[0], "10:05"))
         capacity_denial(change("reschedule", "09:05"))
+        assert snapshot()[0][-1] == before[0][-1], "Appointment changes must not create a pre-encounter handoff"
 
         with connection(site):
             insert("Patient Encounter", patient=patients[winner], practitioner=practitioner[0],

@@ -40,7 +40,7 @@ CHECKPOINTS = {
         unprivileged-actor missing-company-grant wrong-company missing-patient-grant missing-customer-grant unsigned-source wrong-patient missing-tariff invalid-tariff wrong-tariff-currency stock-tariff generic-insert origin-disable origin-denial rollback origin-enable late-rollback
         sequential-create sequential-replay sequential-readback concurrent-baseline
         concurrent-dispatch concurrent-first concurrent-second concurrent-ownership replay peer-owned-draft-denial
-        invoice-readback invoice-line origin-readback neutrality submit unsafe-edit revocation
+        invoice-readback invoice-line origin-readback neutrality finance-unapproved-roles submit unsafe-edit revocation
         revoked-request final-state cleanup
     """.split()),
     "registration": frozenset("""

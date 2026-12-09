@@ -84,6 +84,9 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         _, unprivileged_auth = actor("consultation-unprivileged")
         peer, peer_auth = actor("consultation-authorized-peer", ROLE)
         _, unscoped_auth = actor("consultation-unscoped-preparer", ROLE)
+        unapproved_finance_actors = [
+            actor(f"consultation-{label}")[1] for label in ("cashier", "approver", "auditor")
+        ]
         restricted_actors = {}
         for missing_doctype in ("Patient", "Customer"):
             label = missing_doctype.lower()
@@ -294,6 +297,13 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
             "accountingDelta": len(current["gl"]) - len(contention_state["gl"]),
         }, sort_keys=True), flush=True)
         print("PASS partial consultation: authenticated draft, ownership, replay, denial and ledger checks.", flush=True)
+        probe.at("finance-unapproved-roles")
+        probe.deny(rpc(site, "frappe.client.get", auth, doctype="Sales Invoice", name=name))
+        probe.deny(rpc(site, "frappe.client.submit", auth, doc=payload))
+        for credentials in unapproved_finance_actors:
+            probe.deny(prepare(credentials=credentials))
+            probe.deny(rpc(site, "frappe.client.submit", credentials, doc=payload))
+        probe.compare(revoked_baseline, snapshot())
     finally:
         with site_connection(site):
             user = frappe.get_doc("User", preparer)
