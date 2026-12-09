@@ -244,6 +244,9 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             logs = frappe.get_all("Data Import Log", filters={"data_import": data_import.name},
                                   fields=["success", "messages", "exception"])
             terminal_status = frappe.db.get_value("Data Import", data_import.name, "status")
+            known_statuses = {"Pending", "In Progress", "Success", "Partial Success", "Error", "Timed Out"}
+            reported_status = terminal_status if terminal_status in known_statuses else "unclassified"
+            print(f"Stage A Patient CSV import terminal status: {reported_status}", flush=True)
             assert terminal_status == "Error", "Rejected CSV row must leave the import in Error"
             assert len(logs) == 1 and not logs[0].success
             detail = " ".join(str(logs[0].get(field) or "") for field in ("messages", "exception"))
