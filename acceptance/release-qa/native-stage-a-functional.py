@@ -642,6 +642,13 @@ def run(site, deadlock_signal):
     ))
     consultation = run_path(str(Path(__file__).with_name("native_stage_a_consultation.py")))
     snapshot_control = run_path(str(Path(__file__).with_name("native_stage_a_snapshot_control.py")))
+    identity_evidence = {}
+
+    def qualify_identity():
+        identity_evidence.update(identity_decision["run"](
+            site, fixtures, site_connection, insert, actor, rpc_request, required_message,
+        ))
+
     run_independent_cases((
         ("MariaDB snapshot control", partial(snapshot_control["run"], site, site_connection)),
         ("Consultation draft probe", partial(consultation["run"], site, fixtures, site_connection,
@@ -652,8 +659,7 @@ def run(site, deadlock_signal):
                                       insert, actor, rpc_request, required_message, inventory, run_independent_cases)),
         ("REG-03", partial(registration["run"], site, fixtures, site_connection, insert, actor,
                            rpc_request, required_message)),
-        ("REG-02 preparation", partial(identity_decision["run"], site, fixtures, site_connection, insert,
-                                       actor, rpc_request, required_message)),
+        ("REG-02 preparation", qualify_identity),
         ("LAB-01", partial(lab_order["run"], site, fixtures, site_connection, insert, actor, rpc_request,
                            required_message, inventory)),
         ("IPD-01", verify_admission),
@@ -670,7 +676,7 @@ def run(site, deadlock_signal):
         ("OPD-03/04/05", partial(opd["run_after_stock"], site, fixtures, site_connection, insert, actor,
                                 request, rpc_request, required_message, QUANTITY, inventory, run_independent_cases)),
         ("REG-02 Patient creation pilot", partial(patient_creation["run"], site, fixtures, site_connection,
-                                                insert, actor, rpc_request, inventory)),
+                                                insert, actor, rpc_request, inventory, identity_evidence)),
     ))
 
 

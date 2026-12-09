@@ -1,0 +1,156 @@
+{
+  "fixture_version": 1,
+  "fixture_id": "SYNTHETIC-ASIA-IPD-NURSING",
+  "data_classification": "synthetic",
+  "execution_status": "native runtime not run",
+  "fixtures": {
+    "companies": ["SYNTHETIC-CLINIC-A", "SYNTHETIC-CLINIC-B"],
+    "patients": ["SYNTHETIC-IP-PATIENT-A1", "SYNTHETIC-IP-PATIENT-A2", "SYNTHETIC-IP-PATIENT-B1"],
+    "encounters": ["SYNTHETIC-IP-ENCOUNTER-A1", "SYNTHETIC-IP-ENCOUNTER-A2", "SYNTHETIC-IP-ENCOUNTER-B1"],
+    "wards": ["SYNTHETIC-WARD-A", "SYNTHETIC-WARD-B"],
+    "beds": ["SYNTHETIC-BED-A1", "SYNTHETIC-BED-A2", "SYNTHETIC-BED-B1"],
+    "medication_item": "SYNTHETIC-NONCLINICAL-ITEM",
+    "absolute_times": "Bind relative event ordering to disposable-site server time after verifying its time zone."
+  },
+  "actors": {
+    "physician_a": "Proposed scoped prescriber with access to Clinic A and assigned patients.",
+    "admission_a": "Proposed scoped admission operator in Clinic A, without prescribing authority.",
+    "admission_a_peer": "Independent same-scope session used to test simultaneous claims.",
+    "nurse_a": "Proposed assigned Ward A bedside actor, without order or stock-posting permission.",
+    "nurse_b": "Proposed Ward B nurse in Clinic B with no Clinic A access.",
+    "pharmacy_a": "Proposed scoped inpatient fulfillment actor, distinct from bedside administration.",
+    "billing_a": "Proposed scoped financial reviewer, without clinical approval or bed write permission."
+  },
+  "cases": [
+    {
+      "id": "IPD-01",
+      "gate": "adt",
+      "actors": ["physician_a", "admission_a"],
+      "setup": "Clinic A patient A1 and its same-patient encounter, with bed A1 vacant.",
+      "action": "Order an admission, then admit to bed A1 through the installed native actions.",
+      "expect": [
+        "Exactly one active admission linked to the correct patient, encounter and company.",
+        "Exactly one active occupancy for bed A1 with ordered start and actor evidence.",
+        "Scheduling alone does not mark a bed occupied."
+      ]
+    },
+    {
+      "id": "IPD-02",
+      "gate": "adt",
+      "actors": ["admission_a", "admission_a_peer"],
+      "setup": "Two independently scheduled Clinic A admissions for different patients and one vacant, exclusive bed A1.",
+      "action": "From two sessions, release both admission attempts for bed A1 at the same time. Reload both admissions and occupancy after both responses.",
+      "expect": [
+        "Exactly one admission acquires the bed and the other returns a conflict or stays scheduled.",
+        "No parallel occupancy interval or partially admitted losing record exists.",
+        "Capture both responses and post-race records, not just the visual occupancy indicator."
+      ]
+    },
+    {
+      "id": "IPD-03",
+      "gate": "adt",
+      "actors": ["physician_a", "admission_a"],
+      "setup": "Patient A1 has an active admission. Prepare a second A1 encounter and a Clinic B patient/encounter.",
+      "action": "Attempt a second concurrent admission for A1 and separately attempt to associate the Clinic B patient/encounter with a Clinic A admission.",
+      "expect": [
+        "A parallel admission for the same patient is rejected or surfaced for owner review with no second active admission.",
+        "Wrong company and mismatched patient/encounter are rejected with no new admission or occupancy."
+      ]
+    },
+    {
+      "id": "IPD-04",
+      "gate": "adt",
+      "actors": ["admission_a"],
+      "setup": "A1 occupies bed A1. Bed A2 is occupied in the negative variation and vacant in the positive variation.",
+      "action": "Transfer A1 to bed A2 through the installed native transfer action. Attempt an out-of-scope Clinic B destination in a separate variation.",
+      "expect": [
+        "An occupied or wrong-company destination leaves the original occupancy intact.",
+        "A successful transfer closes the original interval and opens one destination interval without overlap.",
+        "The same admission, patient identity and company are retained."
+      ]
+    },
+    {
+      "id": "IPD-05",
+      "gate": "adt",
+      "actors": ["physician_a", "admission_a", "billing_a"],
+      "setup": "An active Clinic A admission has a current occupancy. Include separate synthetic cases with and without an unresolved service or medication order.",
+      "action": "Schedule discharge. Observe occupancy, then attempt final discharge under the owner-approved configuration.",
+      "expect": [
+        "Scheduling keeps the bed occupied. An authorized final discharge alone releases the bed.",
+        "Pending-work behavior matches the installed and approved settings. No settings override is introduced by the test.",
+        "No billing document, dispense or medication administration is implicitly posted."
+      ]
+    },
+    {
+      "id": "NUR-01",
+      "gate": "nursing_scope",
+      "actors": ["nurse_a", "nurse_b", "admission_a"],
+      "setup": "Active inpatients in both clinics. Establish proposed role and ward assignments separately.",
+      "action": "Attempt named admission/observation access and an observation write for an assigned patient, then repeat as a wrong-ward actor or admission operator.",
+      "expect": [
+        "The assigned nurse may record a synthetic observation using the installed native feature.",
+        "Denied users receive no restricted patient, note, prescription or ward data and create no clinical record.",
+        "Audit evidence identifies actor, patient, admission and timestamp."
+      ]
+    },
+    {
+      "id": "NUR-02",
+      "gate": "nursing_scope",
+      "actors": ["nurse_a", "physician_a"],
+      "setup": "A1 has a prescriber-linked synthetic inpatient medication order with one scheduled line.",
+      "action": "Attempt an order edit or cancellation as the nurse, then have a scoped prescriber act under the approved correction policy.",
+      "expect": [
+        "Nursing role cannot change the prescriber's order or dose quantity.",
+        "Authorized correction keeps prior evidence and retains the order, admission and patient association."
+      ]
+    },
+    {
+      "id": "MED-01",
+      "gate": "inpatient_medication",
+      "actors": ["physician_a", "pharmacy_a", "nurse_a"],
+      "setup": "A1 is admitted and has a matching inpatient encounter and synthetic order item. Use no clinical dose, and keep any stock option disabled.",
+      "action": "Create the native order fixture and inspect the scheduled order line and fulfillment linkage supported by the pinned version.",
+      "expect": [
+        "Order and any fulfillment record reference the same patient, admission, order line and item.",
+        "The test distinguishes order/fulfillment completion from bedside administration.",
+        "ASIA outpatient handoff, stock ledger and financial ledgers have no changes."
+      ]
+    },
+    {
+      "id": "MED-02",
+      "gate": "bedside_capability",
+      "actors": ["nurse_a", "nurse_b"],
+      "setup": "Verify a dedicated administration feature exists in the pinned runtime before attempting any transitions. Supply one eligible synthetic scheduled dose and compare with another patient and a cancelled order.",
+      "action": "Attempt bedside administration as assigned and wrong-ward users, then retry the same scheduled line from two authorized sessions if the pinned version supports the action.",
+      "expect": [
+        "Only assigned authorized nurses may record administration for the correct patient, admission and still-active scheduled order line.",
+        "At most one completed administration exists for the scheduled line.",
+        "Where supported, record outcome, actor and scheduled and actual time. Keep a documented capability gap if dedicated administration is absent."
+      ]
+    },
+    {
+      "id": "MED-03",
+      "gate": "nursing_scope",
+      "actors": ["nurse_a", "nurse_b"],
+      "setup": "A1 has a nursing observation and unresolved synthetic medication order from before transfer or discharge.",
+      "action": "Transfer or discharge through authorized ADT actors as in IPD-04/IPD-05, then recheck nursing access and attempt post-closure entry against the previous ward context.",
+      "expect": [
+        "Ward-based assignment is recalculated under approved policy.",
+        "Old ward context cannot admit a new entry for the transferred or discharged patient without new authorization.",
+        "Historical notes and order evidence remain attached to the original admission."
+      ]
+    },
+    {
+      "id": "BOUNDARY-01",
+      "gate": "asia_boundary",
+      "actors": ["physician_a", "pharmacy_a"],
+      "setup": "One synthetic inpatient encounter linked to the active admission, with the ASIA outpatient handoff configuration otherwise enabled.",
+      "action": "Submit the encounter through the approved synthetic flow and inspect ASIA handoff and invoice behavior.",
+      "expect": [
+        "The inpatient encounter produces no ASIA outpatient prescription handoff.",
+        "Any attempted request to prepare an ASIA Stage A draft from a synthetic inpatient source is denied through its normal guard.",
+        "No stock entry, invoice submission, or financial posting occurs."
+      ]
+    }
+  ]
+}

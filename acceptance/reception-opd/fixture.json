@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "synthetic_only": true,
+  "references": {
+    "clinic": "SYN-OPD-CLINIC",
+    "other_clinic": "SYN-OPD-OTHER-CLINIC",
+    "pharmacy": "SYN-OPD-PHARMACY",
+    "patient": "SYN-OPD-PATIENT",
+    "same_name_patient": "SYN-OPD-SAME-NAME",
+    "practitioner": "SYN-OPD-PRACTITIONER",
+    "appointment": "SYN-OPD-APPOINTMENT",
+    "encounter": "SYN-OPD-ENCOUNTER",
+    "medication": "SYN-OPD-ITEM"
+  },
+  "cases": [
+    {"id":"REG-01","actor":"receptionist","operation":"Create minimal patient record in assigned clinic","expected":"One Patient exists. No encounter, handoff or invoice."},
+    {"id":"REG-02","actor":"registration-supervisor","operation":"Replay the same verified registration identifier, then register a same-name patient with a distinct identifier","expected":"Prevent silent duplicate or merge. Route ambiguous identity to approved review and preserve unrelated patients.","owner_gate":"Identity key and correction policy"},
+    {"id":"REG-03","actor":"receptionist","operation":"Read or update a known patient from another clinic by list and direct document access","expected":"Denied with no persisted change or disclosure."},
+    {"id":"APT-01","actor":"receptionist","operation":"Book within practitioner availability, then try an unavailable slot","expected":"Valid booking succeeds. Unavailable slot fails without a new appointment."},
+    {"id":"APT-02","actor":"receptionist","operation":"Submit competing bookings for one capacity-one practitioner slot from two independent sessions","expected":"No double booking. Capture committed counts and availability after both transactions finish."},
+    {"id":"APT-03","actor":"receptionist","operation":"Reschedule, check in and cancel separate synthetic appointments through native transitions","expected":"Record observed native statuses and slot reuse. No ASIA handoff before signed encounter.","owner_gate":"Queue status and cancellation policy"},
+    {"id":"OPD-01","actor":"physician","operation":"Create appointment-linked encounter, save as draft, submit eligible signed prescription, and exercise replay","expected":"No handoff for draft. Exactly one scoped handoff on submit/replay, with stable source encounter and prescription row links and initial Pending status."},
+    {"id":"OPD-02","actor":"receptionist","operation":"Attempt to create, edit or submit a clinical encounter by direct document access","expected":"Denied. No handoff and no clinical mutation."},
+    {"id":"OPD-03","actor":"physician","operation":"Submit encounter without medication, with sharing disabled, in wrong clinic and with active inpatient reference in distinct cases","expected":"No ASIA outpatient handoff in any case."},
+    {"id":"OPD-04","actor":"physician","operation":"Cancel two signed encounters, with a Pending handoff and a separately reviewed handoff","expected":"Pending becomes Cancelled. Reviewed becomes Review Required. Original clinical and downstream identifiers remain linked."},
+    {"id":"OPD-05","actor":"pharmacist","operation":"Read own scoped handoff and attempt direct read of a known cross-clinic handoff and edits to prescription source","expected":"Scoped read only. Cross-clinic access and prescription edits are denied."}
+  ],
+  "invariants": ["No real patient data", "No invoice submission", "No stock or accounting entry", "Retain audit and source links"]
+}

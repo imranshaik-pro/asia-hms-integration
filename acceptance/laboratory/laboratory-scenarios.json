@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "name": "ASIA HMS laboratory synthetic acceptance",
+  "evidence": {
+    "checkout": "The development README targets Marley Healthcare 16.6.x. ASIA hooks depend on healthcare and provide no laboratory DocType, role grants, or laboratory integration hook.",
+    "upstream": "Marley release notes identify native Sample Collection and Diagnostic Report. Exact installed DocType fields, workflow states, permissions, and report-to-encounter links require disposable-site verification.",
+    "upstream_url": "https://github.com/earthians/marley/releases"
+  },
+  "preconditions": [
+    "A separately approved disposable bench has a recorded image digest and installed app revisions.",
+    "Record effective role and User Permission assignments as configured on that bench. Map native document types and transitions to these scenario labels before running.",
+    "Use only generated synthetic patients, encounters, specimens and results. No result values, method-specific ranges or automatic approvals are specified by this fixture.",
+    "Before and after each action, record the actor, expected and actual permission result, affected document identities and audit changes. For denied actions, compare snapshots for no mutation and no result disclosure.",
+    "Owner review must settle separation of collection, entry, release and acknowledgment roles, cross-clinic access, post-release corrections and external interface replay policy."
+  ],
+  "scope": {
+    "clinics": ["SYN-LAB-CLINIC-A", "SYN-LAB-CLINIC-B"],
+    "patient_ids": ["SYN-LAB-PATIENT-A", "SYN-LAB-PATIENT-B"],
+    "encounter_ids": ["SYN-LAB-ENCOUNTER-A", "SYN-LAB-ENCOUNTER-B"],
+    "specimen_ids": ["SYN-LAB-SPECIMEN-A", "SYN-LAB-SPECIMEN-B", "SYN-LAB-SPECIMEN-A-RECOLLECT"]
+  },
+  "actors": {
+    "SYN-LAB-ORDERER-A": {"clinic": "SYN-LAB-CLINIC-A", "actions": ["order", "read_released", "acknowledge"]},
+    "SYN-LAB-COLLECTOR-A": {"clinic": "SYN-LAB-CLINIC-A", "actions": ["collect", "reject_specimen", "recollect"]},
+    "SYN-LAB-TECHNICIAN-A": {"clinic": "SYN-LAB-CLINIC-A", "actions": ["enter_draft"]},
+    "SYN-LAB-REVIEWER-A": {"clinic": "SYN-LAB-CLINIC-A", "actions": ["release", "cancel_order"]},
+    "SYN-LAB-ORDERER-B": {"clinic": "SYN-LAB-CLINIC-B", "actions": ["order", "read_released", "acknowledge"]},
+    "SYN-LAB-RECEPTION-A": {"clinic": "SYN-LAB-CLINIC-A", "actions": []}
+  },
+  "cases": [
+    {
+      "id": "LAB-01", "action": "order", "actor": "SYN-LAB-ORDERER-A", "expect": "allow",
+      "setup": "Synthetic patient A has an open encounter A and an owner-approved test template.",
+      "checks": ["Order links to the intended patient, encounter and clinic.", "Ordering alone does not collect a specimen or release a result."]
+    },
+    {
+      "id": "LAB-02", "action": "order", "actor": "SYN-LAB-RECEPTION-A", "expect": "deny",
+      "setup": "Receptionist attempts to order a test against encounter A.",
+      "checks": ["Direct write and ordinary UI action are denied.", "No order or result is created."]
+    },
+    {
+      "id": "LAB-03", "action": "collect", "actor": "SYN-LAB-COLLECTOR-A", "expect": "deny",
+      "setup": "Order belongs to patient A. The offered specimen identifier belongs to patient B.",
+      "checks": ["Specimen cannot be linked to patient A.", "Order, specimen and collection audit state remain unchanged."]
+    },
+    {
+      "id": "LAB-04", "action": "collect", "actor": "SYN-LAB-COLLECTOR-A", "expect": "allow",
+      "setup": "Collector has the correctly labeled specimen A and the approved order for encounter A.",
+      "checks": ["Collection links one specimen to the intended order and records actor and timestamp.", "Replay does not create a second active collection for the same specimen identifier."]
+    },
+    {
+      "id": "LAB-05", "action": "recollect", "actor": "SYN-LAB-COLLECTOR-A", "expect": "allow",
+      "setup": "Specimen A has been rejected for an owner-defined synthetic reason. Collector supplies the distinct recollection identifier.",
+      "checks": ["Rejected specimen and reason remain auditable.", "Recollection uses a distinct identifier and the same intended patient and order."]
+    },
+    {
+      "id": "LAB-06", "action": "enter_draft", "actor": "SYN-LAB-TECHNICIAN-A", "expect": "allow",
+      "setup": "Patient A has a valid accepted specimen and a reviewed synthetic test configuration.",
+      "checks": ["Technician enters an owner-provided mock observation into a draft.", "Draft remains unreleased and hidden from unauthorized readers."]
+    },
+    {
+      "id": "LAB-07", "action": "release", "actor": "SYN-LAB-TECHNICIAN-A", "expect": "deny",
+      "setup": "Technician attempts to release their entered draft without reviewer authority.",
+      "checks": ["Release is denied on both ordinary UI and direct write routes.", "No notification or released report is generated."]
+    },
+    {
+      "id": "LAB-08", "action": "release", "actor": "SYN-LAB-REVIEWER-A", "expect": "allow",
+      "setup": "Reviewer checks the owner-supplied draft, identifiers and specimen linkage.",
+      "checks": ["Explicit review records reviewer and timestamp.", "Released report identifies the correct patient and encounter and retains its verification trail."]
+    },
+    {
+      "id": "LAB-09", "action": "read_released", "actor": "SYN-LAB-ORDERER-B", "expect": "deny",
+      "setup": "The released report belongs to clinic A. The ordering role belongs to clinic B.",
+      "checks": ["UI, direct document read, search and restricted report views do not disclose the result.", "No synthetic demographic data is disclosed through errors."]
+    },
+    {
+      "id": "LAB-10", "action": "cancel_order", "actor": "SYN-LAB-REVIEWER-A", "expect": "allow",
+      "setup": "An open synthetic order has no released report. The authorized cancellation reason is supplied.",
+      "checks": ["Cancellation records the actor and reason and preserves the order audit.", "Subsequent result release against the cancelled source is blocked."]
+    },
+    {
+      "id": "LAB-11", "action": "cancel_order", "actor": "SYN-LAB-REVIEWER-A", "expect": "deny",
+      "setup": "A report has already been released against the source order.",
+      "checks": ["Routine cancellation cannot silently remove or invalidate the released report.", "An approved correction or amendment workflow retains historical report and audit linkage."]
+    },
+    {
+      "id": "LAB-12", "action": "acknowledge", "actor": "SYN-LAB-ORDERER-A", "expect": "allow",
+      "setup": "The report is released and scoped to the authorized clinician in clinic A.",
+      "checks": ["The approved acknowledgment action ties to the released record and correct actor.", "Acknowledgment does not modify the released clinical observations."]
+    }
+  ]
+}

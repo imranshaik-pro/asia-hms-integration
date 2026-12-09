@@ -27,7 +27,7 @@ SETTINGS = {"patient_name_by": "Naming Series", "send_registration_msg": 0,
             "collect_registration_fee": 0, "link_customer_to_patient": 0}
 
 
-def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
+def run(site, fixtures, site_connection, insert, actor, rpc, inventory, identity_evidence):
     clinic = fixtures.clinic
 
     def audit_state():
@@ -275,6 +275,11 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             "policyApproved": False,
             "verifiedIdentityMatches": 0,
             "ambiguousRoutedForReview": False,
+            "supervisorConfirmed": False,
+            "identityReplayVerified": False,
+            "identityScopeDenialVerified": False,
+            "identityRollbackVerified": False,
+            **identity_evidence,
             "sameNameKeptSeparate": True,
             "unrelatedChanges": 0,
             "writerActor": "synthetic-registration-creator",

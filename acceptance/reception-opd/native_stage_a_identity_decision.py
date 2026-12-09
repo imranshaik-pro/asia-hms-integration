@@ -27,7 +27,7 @@ CONCURRENT_UNMATCHED = ("ASIA CI Concurrent Unmatched", "1992-07-08", "+15555550
 def run(site, fixtures, site_connection, insert, actor, rpc, required_message):
     with Probe("registration").collect() as probe:
         with observe_native_requests(frappe.app, probe, rpc, PreparationRecovery) as observed_rpc:
-            run_probe(probe, site, fixtures, site_connection, insert, actor, observed_rpc)
+            return run_probe(probe, site, fixtures, site_connection, insert, actor, observed_rpc)
 
 
 def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
@@ -281,6 +281,14 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc):
             count = frappe.db.count("Patient")
             probe.require(count == initial_count, expected=initial_count, actual=count)
         print("PASS partial REG-02: authenticated exact, review, unmatched replay, scope and revocation.", flush=True)
+        return {
+            "verifiedIdentityMatches": int(exact.get("patient_id") == patient.name),
+            "ambiguousRoutedForReview": review.get("action") == "review",
+            "supervisorConfirmed": True,
+            "identityReplayVerified": True,
+            "identityScopeDenialVerified": True,
+            "identityRollbackVerified": True,
+        }
     finally:
         with site_connection(site):
             update_site_config("asia_registration_preparation", "None")
