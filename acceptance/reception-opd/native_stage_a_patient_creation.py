@@ -243,6 +243,8 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         with site_connection(site):
             logs = frappe.get_all("Data Import Log", filters={"data_import": data_import.name},
                                   fields=["success", "messages", "exception"])
+            terminal_status = frappe.db.get_value("Data Import", data_import.name, "status")
+            assert terminal_status == "Error", "Rejected CSV row must leave the import in Error"
             assert len(logs) == 1 and not logs[0].success
             detail = " ".join(str(logs[0].get(field) or "") for field in ("messages", "exception"))
             assert "Patient identity writes require the guarded registration pilot." in detail
