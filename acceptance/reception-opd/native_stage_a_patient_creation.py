@@ -3,12 +3,15 @@
 from concurrent.futures import ThreadPoolExecutor
 from csv import writer
 from io import StringIO
+import json
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
+from frappe.app import application
+from werkzeug.test import Client
 from frappe.core.doctype.data_import.import_provider import get_import_provider
 from frappe.core.doctype.data_import.importer import Importer
 from frappe.installer import update_site_config
@@ -37,6 +40,10 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
                   for kind in ("Patient", "Contact", "Customer", ROSTER, creation.RECEIPT)),
             inventory(),
         )
+
+    def protected_state():
+        return tuple(frappe.get_all(kind, fields=["*"], order_by="name")
+                     for kind in ("Patient", "Contact", "Customer", ROSTER, creation.RECEIPT)), inventory()
 
     with site_connection(site):
         assert not frappe.conf.get("asia_registration_preparation")
@@ -80,10 +87,19 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         token = uuid4().hex
         deny_http(request(outsider, token), 403, "PermissionError")
         deny_http(request(auth, token, clinic=fixtures.pharmacy), 403, "PermissionError")
-        deny_http(rpc(site, "frappe.client.insert", auth, doc={
-            "doctype": "Patient", "first_name": "ASIA CI Direct Patient",
-            "dob": "2001-02-03", "sex": sex,
-        }), 403, "PermissionError")
+        direct = {"first_name": "ASIA CI Direct Patient", "dob": "2001-02-03", "sex": sex}
+        with site_connection(site):
+            writer_baseline = protected_state()
+        deny_http(rpc(site, "frappe.client.insert", auth, doc={"doctype": "Patient", **direct}),
+                  403, "PermissionError")
+        response = Client(application).post(
+            "/api/resource/Patient", base_url=f"http://{site}",
+            headers={"Authorization": auth, "Accept": "application/json"}, json=direct,
+        )
+        deny_http((response.status_code, response.get_json(silent=True) or {}), 403, "PermissionError")
+        desk = {"doctype": "Patient", "name": "new-asia-ci-patient-probe", "__islocal": 1, **direct}
+        deny_http(rpc(site, "frappe.desk.form.save.savedocs", auth, doc=json.dumps(desk), action="Save"),
+                  403, "PermissionError")
         with site_connection(site):
             fields = frappe._dict(first_name="ASIA CI Patient Import Guard", sex=sex, dob="2001-02-03")
             import_context = SimpleNamespace(
@@ -112,6 +128,7 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             finally:
                 frappe.db.rollback()
             assert state() == baseline and audit_state() == audit_baseline
+            assert protected_state() == writer_baseline
             print("PASS partial REG-02: native import writer and internal ORM insertion denied.", flush=True)
             member = frappe.db.get_value(ROSTER, {"clinic": clinic, "patient": fixtures.patient}, "name")
             assert member
@@ -223,7 +240,7 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
         with site_connection(site):
             data_import = frappe.get_doc("Data Import", payload["message"]["name"])
             assert data_import.owner == peer and data_import.payload_count == 1
-            before_import = state()
+            before_import = protected_state()
         with patch.object(frappe, "in_test", True):
             status, payload = rpc(
                 site, "frappe.core.doctype.data_import.data_import.form_start_import",
@@ -235,7 +252,7 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             exception = "none" if exception is None else "unclassified"
         started = result.get("message") is True
         with site_connection(site):
-            unchanged = state() == before_import
+            unchanged = protected_state() == before_import
         safe_status = status if type(status) is int and 100 <= status <= 599 else "unclassified"
         print(f"Stage A Patient CSV import start: status={safe_status} exception={exception} "
               f"jobStarted={started} protectedStateUnchanged={unchanged}", flush=True)
@@ -251,7 +268,27 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory):
             assert len(logs) == 1 and not logs[0].success
             detail = " ".join(str(logs[0].get(field) or "") for field in ("messages", "exception"))
             assert "Patient identity writes require the guarded registration pilot." in detail
-            assert state() == before_import
+            assert protected_state() == before_import
+        # Synthetic actor and clinic labels avoid exposing account or patient identifiers.
+        # This record documents native coverage. Owner approval remains separate.
+        print("Stage A native case REG-02-v1: " + json.dumps({
+            "policyApproved": False,
+            "verifiedIdentityMatches": 0,
+            "ambiguousRoutedForReview": False,
+            "sameNameKeptSeparate": True,
+            "unrelatedChanges": 0,
+            "writerActor": "synthetic-registration-creator",
+            "importActor": "synthetic-registration-peer",
+            "scope": "synthetic-configured-clinic",
+            "guardedRequestStatus": distinct[0],
+            "writersDenied": ["rpc", "rest", "desk", "importer", "internal-orm", "csv-import"],
+            "configuredCustomProvider": False,
+            "importStartStatus": status,
+            "importOwnerMatches": data_import.owner == peer,
+            "importTerminalStatus": terminal_status,
+            "importGuardRejected": True,
+            "protectedStateUnchanged": unchanged,
+        }, sort_keys=True), flush=True)
         print("PASS partial REG-02: authenticated CSV import job reached the Patient guard.", flush=True)
     finally:
         with site_connection(site):
