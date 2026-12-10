@@ -407,6 +407,9 @@ def run(site, fixtures, connection, insert, actor, rpc, message, inventory, run_
             with patch.object(BookingPolicy, "audit", staticmethod(fail_after_cancel)):
                 denial(cancel(), 417, "ValidationError")
             assert injected and snapshot() == before and cancelled_state() == before_documents
+            # A rolled-back cancellation must leave the slot occupied.
+            capacity_denial(book(patients[1], practitioner[1], units[0], "11:00", token=auth))
+            assert snapshot() == before and cancelled_state() == before_documents
 
             result = message(cancel(), "native eligible appointment cancellation")
             assert result["name"] == booked["name"] and result["status"] == "Cancelled"

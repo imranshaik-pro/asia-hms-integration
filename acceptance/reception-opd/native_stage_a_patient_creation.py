@@ -273,6 +273,9 @@ def run(site, fixtures, site_connection, insert, actor, rpc, inventory, identity
         # This record documents native coverage. Owner approval remains separate.
         print("Stage A native case REG-02-v1: " + json.dumps({
             "policyApproved": False,
+            "engineeringPrinciplesApproved": True,
+            "demographicCorrectionQualified": False,
+            "releaseWriterInventoryQualified": False,
             "verifiedIdentityMatches": 0,
             "ambiguousRoutedForReview": False,
             "supervisorConfirmed": False,

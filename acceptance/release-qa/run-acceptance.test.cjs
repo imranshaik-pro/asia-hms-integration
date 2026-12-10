@@ -236,6 +236,8 @@ test("reviewed wrapper envelope attributes evidence even with omitted GitHub ste
   const complete = collectHostedEvidence("42", sha, invokeEnvelope({}));
   const qualifiedRegistration = {
     policyApproved: true, verifiedIdentityMatches: 1, ambiguousRoutedForReview: true,
+    engineeringPrinciplesApproved: true, demographicCorrectionQualified: true,
+    releaseWriterInventoryQualified: true,
     supervisorConfirmed: true, identityReplayVerified: true,
     identityScopeDenialVerified: true, identityRollbackVerified: true,
     sameNameKeptSeparate: true, unrelatedChanges: 0, writerActor: "synthetic-registration-creator",
@@ -254,6 +256,8 @@ test("reviewed wrapper envelope attributes evidence even with omitted GitHub ste
   assert.equal(status(qualifiedRegistration), "pass");
   for (const change of [
     { writersDenied: ["csv-import"] }, { importTerminalStatus: "In Progress" },
+    { engineeringPrinciplesApproved: false }, { demographicCorrectionQualified: false },
+    { releaseWriterInventoryQualified: false },
     { supervisorConfirmed: false }, { identityReplayVerified: false },
     { identityScopeDenialVerified: false }, { identityRollbackVerified: false },
     { protectedStateUnchanged: false }, { policyApproved: false }, { configuredCustomProvider: true },

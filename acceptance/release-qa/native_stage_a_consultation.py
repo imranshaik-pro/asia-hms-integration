@@ -301,6 +301,7 @@ def run_probe(probe, site, fixtures, site_connection, insert, actor, rpc, invent
         probe.deny(rpc(site, "frappe.client.get", auth, doctype="Sales Invoice", name=name))
         probe.deny(rpc(site, "frappe.client.submit", auth, doc=payload))
         for credentials in unapproved_finance_actors:
+            probe.deny(rpc(site, "frappe.client.get", credentials, doctype="Sales Invoice", name=name))
             probe.deny(prepare(credentials=credentials))
             probe.deny(rpc(site, "frappe.client.submit", credentials, doc=payload))
         probe.compare(revoked_baseline, snapshot())

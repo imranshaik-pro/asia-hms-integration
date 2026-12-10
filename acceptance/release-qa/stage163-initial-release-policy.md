@@ -18,6 +18,14 @@ This review copy records existing constraints and requests decisions. It grants 
 - OPD-04 remains in clinician review. The submitted Medication Request links to the encounter through order_group. The encounter's native cancellation handler leaves Medication Requests to their own lifecycle. A status setter alone does not clear the submitted link. Any later proposal needs a native dependency inventory, fulfillment checks, pharmacist reconciliation and explicit scope approval before eligibility is exercised. No Cancel grant or link bypass is authorized.
 - BOUNDARY-01 needs a legitimate supported linked inpatient source and guard-specific denial. An earlier missing-handoff response cannot close it. LAB-02 needs separate authenticated browser execution authority and positive and restricted Desk observations. Dependency closure, mysqlclient ABI verification, immutable OCI inputs and isolated rollback qualification remain release prerequisites.
 
+## Stage 164 owner approval
+
+- REG-02 engineering may enforce no automatic merge, authorized supervisor confirmation for ambiguity, a recorded correction reason and immutable audit history, and default denial of unqualified writers. Matching attributes, correction roles, retention and the release provider inventory remain open.
+- FA-09 engineering may support scoped preparer drafts, scoped read-only auditor access, company isolation and revocation. Keep cashier and approver privileges denied until their exact grants are approved. Stage A submission and posting remain disabled.
+- APT-03 engineering may qualify scoped booking, rescheduling and check-in, reasoned cancellation by an authorized actor, linked encounter protection, post-commit slot release and conflict denial. Queue transitions, timing and exact actor assignments still require approval.
+
+The REG-02 engineering approval is distinct from operational approval, native demographic correction qualification and release writer qualification. The completion gate requires all four.
+
 ## Requested sign-off
 
 Record the approver, date, exact policy revision, scope and any exception for each gate independently. Until all required decisions for a gate are recorded, keep its approval field and release permissions unchanged.

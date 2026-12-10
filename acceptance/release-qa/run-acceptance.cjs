@@ -44,6 +44,8 @@ const schemas = new Map([
   ["reception-opd/REG-02", {
     policyApproved: "boolean", verifiedIdentityMatches: "number", ambiguousRoutedForReview: "boolean",
     sameNameKeptSeparate: "boolean", unrelatedChanges: "number", writerActor: "string", importActor: "string",
+    engineeringPrinciplesApproved: "boolean", demographicCorrectionQualified: "boolean",
+    releaseWriterInventoryQualified: "boolean",
     supervisorConfirmed: "boolean", identityReplayVerified: "boolean",
     identityScopeDenialVerified: "boolean", identityRollbackVerified: "boolean",
     scope: "string", guardedRequestStatus: "number", writersDenied: "string-array", configuredCustomProvider: "boolean",
@@ -313,7 +315,9 @@ function run(suites, mode, handle) {
           }
           if (key === "reception-opd/REG-02") {
             const requiredWriters = ["csv-import", "desk", "importer", "internal-orm", "rest", "rpc"];
-            if (!observation.policyApproved || !observation.ambiguousRoutedForReview || !observation.supervisorConfirmed ||
+            if (!observation.policyApproved || !observation.engineeringPrinciplesApproved ||
+                !observation.demographicCorrectionQualified || !observation.releaseWriterInventoryQualified ||
+                !observation.ambiguousRoutedForReview || !observation.supervisorConfirmed ||
                 !observation.identityReplayVerified || !observation.identityScopeDenialVerified ||
                 !observation.identityRollbackVerified ||
                 JSON.stringify([...observation.writersDenied].sort()) !== JSON.stringify(requiredWriters) ||
